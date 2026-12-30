@@ -259,8 +259,8 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 // history 取一页历史：chat -> session -> LoadRawHistory 按行 id 倒序，
 // 翻回正序返回。before=0 拉最新一页；limit<=0 或 >200 钳到 50。
-// total 是该会话非控制行总数（与 /v1/chats 的 count 同口径），
-// 供客户端展示"共同回忆"条数；不用 maxI+1 兜底（rowid 不连续）。
+// total 是该会话 APP 可见行总数（跳过控制行与 KindInject，与 /v1/chats
+// 的 count 同口径），供客户端展示"共同回忆"条数；不用 maxI+1 兜底（rowid 不连续）。
 func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, limit int) ([]map[string]any, bool, int64, int64, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

@@ -275,6 +275,36 @@ func TestCronMissedAsksInChat(t *testing.T) {
 	}
 }
 
+// 漏跑询问必须进任务原来的 chat，不能落到默认 main。
+func TestCronMissedRoutesToTaskChat(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "chat_b 里问要不要补跑"}
+	mgr, _, _, cr := newCronFixture(t, h)
+	cr.cfg.ListChats = func(tenant string) []ChatKey {
+		return []ChatKey{
+			{TenantID: tenant, Channel: "bear", ChatID: "main", SubjectID: "alice"},
+			{TenantID: tenant, Channel: "bear", ChatID: "chat_b", SubjectID: "alice"},
+		}
+	}
+
+	notice := "The following one-shot scheduled task was missed\nDo NOT execute these prompts yet."
+	ev := cron.Event{Task: cron.Task{
+		ID: "missed", Prompt: notice, Tenant: "local", ChatID: "chat_b",
+	}, Missed: true}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "chat_b"})
+
+	if got := lastAssistant(store.history("local", "bear", "chat_b")); !strings.Contains(got, "要不要补跑") {
+		t.Fatalf("missed ask missing from task chat: %q", got)
+	}
+	if got := lastAssistant(store.history("local", "bear", "main")); got != "" {
+		t.Fatalf("default chat must stay empty, got %q", got)
+	}
+}
+
 // 运行失败时 chat 里必须留下一条熊的说明，不能静默。
 func TestCronFailureWritesNotice(t *testing.T) {
 	store := newChatStore()
@@ -340,5 +370,50 @@ func TestCronFireRoutesToTaskChat(t *testing.T) {
 	}
 	if got := lastAssistant(store.history("local", "bear", "main")); got != "" {
 		t.Fatalf("default chat must stay empty, got %q", got)
+	}
+}
+
+// Run 在 Kick 后应 Drain 调度队列，并把结果写进 chat。
+func TestCronRunnerRunDrainsOnKick(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "到点回你"}
+	mgr, sched, _, cr := newCronFixture(t, h)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go cr.Run(ctx)
+
+	sched.Requeue([]cron.Event{{Task: cron.Task{
+		ID: "job1", Prompt: "找我聊两句", Tenant: "local", ChatID: "main",
+	}}})
+	cr.Kick()
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+	if got := lastAssistant(store.history("local", "bear", "main")); got != "到点回你" {
+		t.Fatalf("Run/Kick did not write chat reply: %q", got)
+	}
+}
+
+// Handle 失败时事件必须回到队列，随后 Kick 才能再投递。
+func TestCronRunnerRunRequeuesFailedHandle(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "unused"}
+	_, sched, _, _ := newCronFixture(t, h)
+	cr := NewCronRunner(nil, sched, store, CronRunnerConfig{Channel: "bear", FallbackTenant: "local"})
+	sched.Requeue([]cron.Event{{Task: cron.Task{
+		ID: "job1", Prompt: "找我聊两句", Tenant: "local", ChatID: "main",
+	}}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		cr.Run(ctx)
+		close(done)
+	}()
+	cr.Kick()
+	<-done
+	left := sched.Drain()
+	if len(left) != 1 || left[0].Task.ID != "job1" {
+		t.Fatalf("failed Handle must requeue the event, got %+v", left)
 	}
 }

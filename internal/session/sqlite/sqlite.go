@@ -701,13 +701,13 @@ func (s *Store) UpsertBinding(ctx context.Context, tenant, channel, chatID, sess
 
 // ListByTenant 返回该租户在本渠道的 chat_bindings 清单（/v1/chats 列表用）。
 // 只读查询，不做租约校验——绑定归属由 Gateway 层 token 保证。
-// count 是绑定 session 内非控制消息条数（口径与 /history 跳过 IsControl
-// 行一致）；控制 kind 词表与 agent.Kind.IsControl 保持同步，空会话为 0。
+// count 是绑定 session 内 APP 可见消息条数（口径与 /history 跳过控制行
+// 和 KindInject 一致）；kind 词表须与 gateway.visibleHistory 同步，空会话为 0。
 // title 来自绑定 session（AI 命名后的可读标题，未命名时是 channel:chatID）。
 func (s *Store) ListByTenant(ctx context.Context, tenant, channel string) ([]map[string]any, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT b.chat_id, b.session_id, b.subject_id, b.created_at, b.last_active,
 		COALESCE(sn.title, '') AS title,
-		COALESCE(SUM(CASE WHEN m.kind NOT IN ('compact_boundary','view_clear','fork','turn_end') THEN 1 ELSE 0 END), 0) AS count
+		COALESCE(SUM(CASE WHEN m.kind NOT IN ('compact_boundary','view_clear','fork','turn_end','inject') THEN 1 ELSE 0 END), 0) AS count
 		FROM chat_bindings b
 		LEFT JOIN sessions sn ON sn.id = b.session_id
 		LEFT JOIN messages m ON m.session_id = b.session_id

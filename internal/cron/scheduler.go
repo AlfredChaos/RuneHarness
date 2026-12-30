@@ -19,7 +19,7 @@ import (
 
 // Event 是一次触发事件。Missed=false 为正常到点触发（Task 是源任务）；
 // Missed=true 为启动时漏跑汇总（Task.Prompt 是"先问用户再执行"的通知
-// 文本，Task.ID 为占位值）。
+// 文本，Task.ID 为占位值；Tenant/ChatID 保留原任务归属，便于问回原会话）。
 type Event struct {
 	Task   Task
 	Missed bool
@@ -155,7 +155,7 @@ func (s *Scheduler) release() {
 }
 
 // sweepMissed 把"创建时算出的下次点火已过"的一次性任务挑出来：
-// 删除 + 汇总为一条通知事件（模型先问用户要不要补跑，不擅自执行）。
+// 删除 + 按原 tenant/chat 汇总通知事件（模型先问用户要不要补跑，不擅自执行）。
 // 周期任务不算漏跑——check 的锚定逻辑会就地触发一次追赶。
 func (s *Scheduler) sweepMissed() {
 	now := s.cfg.Now()
@@ -183,7 +183,22 @@ func (s *Scheduler) sweepMissed() {
 			s.nextFire[t.ID] = time.Time{}
 		}
 	}
-	s.enqueue(Event{Task: Task{ID: "missed", Prompt: missedNotice(missed)}, Missed: true})
+	type dest struct{ tenant, chatID string }
+	order := make([]dest, 0)
+	groups := map[dest][]Task{}
+	for _, t := range missed {
+		k := dest{tenant: t.Tenant, chatID: t.ChatID}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], t)
+	}
+	for _, k := range order {
+		s.enqueue(Event{Task: Task{
+			ID: "missed", Prompt: missedNotice(groups[k]),
+			Tenant: k.tenant, ChatID: k.chatID,
+		}, Missed: true})
+	}
 }
 
 // check 是每秒轮询体：session 任务总是处理（进程私有无双火风险），

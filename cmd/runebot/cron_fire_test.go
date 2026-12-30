@@ -22,7 +22,7 @@ func TestCronFireDoesNotWriteOutbox(t *testing.T) {
 	}
 
 	var fired []cron.Event
-	handler := cronFireHandler("local", func(ev cron.Event) { fired = append(fired, ev) })
+	handler := cronFireHandler(func(ev cron.Event) { fired = append(fired, ev) })
 	handler(cron.Event{Task: cron.Task{ID: "job1", Prompt: "找我聊两句", Tenant: "local", ChatID: "main"}})
 
 	rows, err := db.ListNotifications(context.Background(), "local")

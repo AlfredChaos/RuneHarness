@@ -147,7 +147,7 @@ func main() {
 		cronCtx := scope.WithScope(context.Background(), gwScope)
 		cronSched = cron.NewScheduler(cronStore, cronCtx, cron.Config{
 			LockPath: filepath.Join(filepath.Dir(dbPath), cron.LockFileName(wd)),
-			OnFire: cronFireHandler(fallbackTenant, func(cron.Event) {
+			OnFire: cronFireHandler(func(cron.Event) {
 				if cronRun != nil {
 					cronRun.Kick()
 				}
@@ -510,7 +510,7 @@ func warnPostBudget(cfg compact.Config, system string) {
 }
 
 // cronFireHandler 是调度器 OnFire：只唤醒投递，不写 notify outbox。
-func cronFireHandler(_ string, dispatch func(cron.Event)) func(cron.Event) {
+func cronFireHandler(dispatch func(cron.Event)) func(cron.Event) {
 	return func(ev cron.Event) {
 		if dispatch != nil {
 			dispatch(ev)

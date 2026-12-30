@@ -1,11 +1,14 @@
 package cron
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"runeharness/internal/scope"
 )
 
 // newSched 造一个持锁属主调度器：真实锁文件（t.TempDir）+ 可控时钟。
@@ -187,6 +190,54 @@ func TestSchedulerSweepMissedOneShot(t *testing.T) {
 	}
 	if !strings.Contains((*fired)[0].Task.Prompt, "missed-one") {
 		t.Fatal("missed notice should embed the original prompt")
+	}
+}
+
+// 漏跑询问必须回到任务原来的 chat/tenant，不能合成一条无归属事件。
+func TestSchedulerSweepMissedPreservesChatAndTenant(t *testing.T) {
+	s, _ := tempStore(t)
+	created := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	if _, err := s.Add(scope.WithScope(context.Background(), scope.Scope{
+		TenantID: "local", Workspace: testWorkspace, ChatID: "chat_b",
+	}), Task{
+		Cron: "0 0 1 * *", Prompt: "ask-b", Recurring: false, Durable: true, CreatedAt: created,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(scope.WithScope(context.Background(), scope.Scope{
+		TenantID: "other", Workspace: testWorkspace, ChatID: "chat_c",
+	}), Task{
+		Cron: "0 0 1 * *", Prompt: "ask-c", Recurring: false, Durable: true, CreatedAt: created,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2024, 6, 3, 10, 0, 0, 0, time.UTC)
+	fired := new([]Event)
+	sc := NewScheduler(s, scope.WithScope(context.Background(), scope.SystemScope(testWorkspace)), Config{
+		LockPath: filepath.Join(t.TempDir(), "l.lock"),
+		Now:      func() time.Time { return now },
+		OnFire:   func(ev Event) { *fired = append(*fired, ev) },
+	})
+	sc.tryAcquire()
+	defer sc.release()
+	if len(*fired) != 2 {
+		t.Fatalf("missed tasks on different chats must stay separate, got %+v", *fired)
+	}
+	got := map[string]Event{}
+	for _, ev := range *fired {
+		if !ev.Missed {
+			t.Fatalf("expected missed event, got %+v", ev)
+		}
+		got[ev.Task.ChatID] = ev
+	}
+	if ev, ok := got["chat_b"]; !ok || ev.Task.Tenant != "local" || !strings.Contains(ev.Task.Prompt, "ask-b") {
+		t.Fatalf("chat_b missed event = %+v", ev)
+	}
+	if ev, ok := got["chat_c"]; !ok || ev.Task.Tenant != "other" || !strings.Contains(ev.Task.Prompt, "ask-c") {
+		t.Fatalf("chat_c missed event = %+v", ev)
+	}
+	if strings.Contains(got["chat_b"].Task.Prompt, "ask-c") || strings.Contains(got["chat_c"].Task.Prompt, "ask-b") {
+		t.Fatalf("missed prompts leaked across chats: %+v", *fired)
 	}
 }
 
