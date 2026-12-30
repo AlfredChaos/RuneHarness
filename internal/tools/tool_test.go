@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -69,6 +73,41 @@ func TestRunCommandTimeoutSeconds(t *testing.T) {
 	if !strings.Contains(out, "exit error") {
 		t.Fatalf("out = %q, want killed-command exit error", out)
 	}
+}
+
+// 超时必须杀掉整个进程组：sh 留下的 sleep 子进程不能继续占着 stdout，
+// 也不能在超时后继续存活。
+func TestRunCommandTimeoutKillsChildProcess(t *testing.T) {
+	ws := t.TempDir()
+	pidFile := filepath.Join(ws, "child.pid")
+	start := time.Now()
+	out, err := RunCommand{}.Run(scopedCtx(ws),
+		json.RawMessage(`{"command":"sleep 8 & echo $! > child.pid; wait","timeout_seconds":1}`))
+	if err != nil {
+		t.Fatalf("Run error = %v（超时是输出里的 exit error，不是 Go error）", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("took %v, timeout did not stop the child holding stdout", elapsed)
+	}
+	if !strings.Contains(out, "exit error") {
+		t.Fatalf("out = %q, want killed-command exit error", out)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("child pid file: %v", err)
+	}
+	var childPid int
+	if _, err := fmt.Sscanf(string(data), "%d", &childPid); err != nil || childPid <= 0 {
+		t.Fatalf("child pid = %q", data)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPid, 0); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("child process %d still alive after timeout", childPid)
 }
 
 // 省略与越界的 timeout_seconds 都回落到默认值/上限，命令正常跑完。

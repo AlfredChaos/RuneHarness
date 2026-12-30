@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"runeharness/internal/scope"
@@ -122,6 +123,14 @@ func (r RunCommand) Run(ctx context.Context, raw json.RawMessage) (string, error
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", args.Command)
 	cmd.Dir = sc.Workspace
+	// 独立进程组：Linux 上 sh 不会 exec 单命令，CommandContext 默认只杀 sh，
+	// 子进程会继续占着 stdout，CombinedOutput 一直等到子进程自己退出。
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	// 不在工具侧截断：超限输出由回填层落 blob 换指针（plan §4.2）。
 	res := string(out)
