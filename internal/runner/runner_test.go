@@ -218,7 +218,8 @@ func TestAskRoundTrip(t *testing.T) {
 	if err := mgr.Answer(ctx, k, askID, true); err != nil {
 		t.Fatal(err)
 	}
-	// 等 turn_end
+	// 等 turn_end：第二段等待单独计时，避免沿用第一段已消耗的 deadline。
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		out, _, _ := s.ledger.Since(0)
 		for _, ev := range out {

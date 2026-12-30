@@ -203,9 +203,15 @@ func TestKillCascadesToProcessGroup(t *testing.T) {
 	for _, tk := range m.List() {
 		waitStatus(t, m, tk.ID)
 	}
-	if err := syscall.Kill(childPid, 0); err == nil {
-		t.Fatalf("child process %d still alive after Shutdown", childPid)
+	// SIGKILL 之后到被回收之间，kill(pid,0) 仍可能成功，所以轮询到子进程消失。
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPid, 0); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatalf("child process %d still alive after Shutdown", childPid)
 }
 
 func TestShutdownKillsRunning(t *testing.T) {
