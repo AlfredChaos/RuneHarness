@@ -5,7 +5,7 @@
 - 数据源：线上容器 `runebot`（广州，镜像 `runebot:m3`，2026-11-01 启动）只读快照：
   `sessions-snapshot.db`、`memory-snapshot.db`、`SOUL.md`、`prod.env`、`runebot-filtered.log`（2026-11-01 至 2026-12-30）。
 - 故事会话：`01a2bd4e-fed1-7194-a087-4779de7fe45f`（39 个完成 turn，2026-12-28 23:40:00 至 2026-12-29 18:26:50，UTC+8）。
-- 评测脚本：本地 `scripts/eval/narrative/main.go`（按交付要求 PR 只含本报告；复现命令与关键代码见附录 C）。
+- 评测脚本：`scripts/eval/narrative/main.go`（随本 PR 提交，Go 1.26 / 仓库 `go.mod` 依赖；复现命令与关键代码见附录 C）。
 
 ## 1. 结论
 
@@ -555,7 +555,7 @@
 
 ## 附录 C：复现命令与关键代码
 
-> 按交付要求，本 PR 只含本报告；评测脚本在本地 `scripts/eval/narrative/main.go`（未提交），以下命令给出完整参数，可把该脚本放到同一相对路径后运行。所有生产 DB 操作只读，质量/压缩实验使用独立副本。
+> 评测脚本随本 PR 提交为 `scripts/eval/narrative/main.go`（Go 1.26、仓库 `go.mod` 依赖），以下命令在仓库根目录运行。`sessions-snapshot.db`、`memory-snapshot.db`、`SOUL.md`、`prod.env` 是生产私有快照，未入库；需按文件头注释的输入格式另行只读获取。所有生产 DB 操作只读，质量/压缩实验使用独立副本。
 
 ### C.1 数据快照与 token 曲线
 

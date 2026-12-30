@@ -1,0 +1,1162 @@
+// Command narrative is the evaluation harness for RuneHarness issue #2
+// ("agent narrative quality degraded"). It reads a private snapshot of the
+// production session store and memory store, rebuilds the request the bot sent
+// at a given point, and replays that request under several context shapes
+// (arms) against the same model channel. It changes no product code.
+//
+// Modes:
+//
+//	reconstruct  print the rebuilt system prompt size, the view size and the
+//	             token estimate. Use it to validate the rebuild against the
+//	             production turn_end rows (system_bytes, prompt_tokens).
+//	behave       one chat call WITH the production tool list. It records
+//	             whether the model tells the story or detours into tool calls.
+//	quality      one chat call WITHOUT tools per (arm × run); story text only.
+//	             Arms: A full view, B production-compacted view, C3/C7 last N
+//	             user turns, G full view without tool traffic, D system only,
+//	             E system only + dropped rule bodies restored, F arm D on a
+//	             second model channel.
+//	compact      run the production compactor (Maintain) on the view and
+//	             record the raw summary response when it fails.
+//	judge        blind LLM scoring of a quality JSONL (arm labels removed).
+//
+// Inputs are private: snapshot DBs, SOUL.md and env files stay outside the
+// repository. See docs/narrative-degradation-2026-12-30.md.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/joho/godotenv"
+
+	"runeharness/internal/agent"
+	"runeharness/internal/bgtask"
+	"runeharness/internal/compact"
+	"runeharness/internal/cron"
+	"runeharness/internal/llm"
+	"runeharness/internal/memory"
+	"runeharness/internal/prompt"
+	"runeharness/internal/scope"
+	"runeharness/internal/session/sqlite"
+	"runeharness/internal/todo"
+	"runeharness/internal/tools"
+)
+
+const (
+	tenantID = "bear"
+	subject  = "app"
+	space    = "subject/" + subject
+	// Production bot settings (runebot.env + cmd/runebot/main.go, read 2026-12-30).
+	prodWindow        = 1_000_000
+	prodMaxOutput     = 8192
+	prodCompactTokens = 80_000
+	prodEffort        = "high"
+	prodMaxCompletion = 131072
+	// ruleBodies are the memory entries the SOUL delegates story telling to.
+	ruleBodyStory = "story-rules"
+	ruleBodyBond  = "bond-stories"
+)
+
+type config struct {
+	mode     string
+	sessions string
+	memory   string
+	soul     string
+	env      string
+	env2     string
+	model2   string
+	session  string
+	upto     int64
+	memver   int64
+	prompt   string
+	arms     string
+	runs     int
+	out      string
+	ref      string
+	seed     uint64
+	conc     int
+	jenv     string
+	jmodel   string
+	in       string
+}
+
+func main() {
+	var c config
+	flag.StringVar(&c.mode, "mode", "reconstruct", "reconstruct|behave|quality|compact|judge")
+	flag.StringVar(&c.sessions, "sessions", "", "sessions.db COPY (compact and quality mode write to it)")
+	flag.StringVar(&c.memory, "memory", "", "memory.db snapshot (read-only)")
+	flag.StringVar(&c.soul, "soul", "", "SOUL.md as deployed")
+	flag.StringVar(&c.env, "env", "", "env file with OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL (model under test)")
+	flag.StringVar(&c.env2, "env2", "", "optional second channel env file (arm F)")
+	flag.StringVar(&c.model2, "model2", "", "optional model override for env2")
+	flag.StringVar(&c.session, "session", "", "session id")
+	flag.Int64Var(&c.upto, "upto", 0, "base message id: view = rows with id <= upto")
+	flag.Int64Var(&c.memver, "memver", 0, "memory_log version for the system prompt rebuild")
+	flag.StringVar(&c.prompt, "prompt", "", "narrative prompt, appended as the new user message")
+	flag.StringVar(&c.arms, "arms", "", "comma-separated arms")
+	flag.IntVar(&c.runs, "runs", 3, "runs per arm")
+	flag.StringVar(&c.out, "out", "", "output directory")
+	flag.StringVar(&c.ref, "ref", "", "reference story file (judge mode)")
+	flag.Uint64Var(&c.seed, "seed", 20261230, "random seed")
+	flag.IntVar(&c.conc, "conc", 3, "max concurrent requests")
+	flag.StringVar(&c.jenv, "jenv", "", "judge channel env file (default: -env)")
+	flag.StringVar(&c.jmodel, "jmodel", "deepseek-v4-pro", "judge model")
+	flag.StringVar(&c.in, "in", "", "quality JSONL to judge")
+	flag.Parse()
+	log.SetFlags(0)
+	if err := run(&c); err != nil {
+		log.Fatalf("narrative: %v", err)
+	}
+}
+
+func run(c *config) error {
+	switch c.mode {
+	case "judge":
+		return judgeAll(c)
+	case "reconstruct", "behave", "quality", "compact":
+		return experiment(c)
+	}
+	return fmt.Errorf("unknown mode %q", c.mode)
+}
+
+// ---- production rebuild -----------------------------------------------------
+
+// prodTools mirrors the tool registry of cmd/runebot with the companion
+// profile and RUNE_SUBAGENT unset: 11 tools, same order as the config log.
+func prodTools() *tools.Registry {
+	return tools.NewRegistry(
+		tools.CurrentTime{}, tools.ListDir{}, tools.ReadFile{}, tools.RunCommand{}, todo.NewManager(),
+		bgtask.ListTool{}, bgtask.KillTool{}, compact.Tool{},
+		cron.CreateTool{}, cron.ListTool{}, cron.DeleteTool{},
+	)
+}
+
+func prodOverhead() int { return compact.TextTokens(string(mustJSON(prodTools().Specs()))) }
+
+type memRow struct {
+	name, typ, descr, body, source string
+	created, updated               int64
+}
+
+type memoryView struct {
+	text                    string // rendered <memory-index> + <memory> blocks
+	indexBytes, bodyBytes   int
+	rows                    map[string]memRow // replayed state at the version
+	injected, droppedBodies []string          // bodies inside / outside the budget
+	walk                    []walkRow         // budget walk in BodiesOf order
+}
+
+// walkRow is one step of the body-budget walk (MaxBodyBytes = 16384, stop at
+// the first overflow). in=false marks the row where the walk stopped and all
+// rows after it.
+type walkRow struct {
+	name       string
+	bytes, cum int
+	in         bool
+}
+
+// rebuildMemory replays memory_log up to version into a temporary memory DB
+// and renders the injected block through the production memory package, so
+// the budget rule (ORDER BY updated_at DESC, 4096B per body, 16384B total,
+// stop at the first overflow) is the production one.
+func rebuildMemory(memDB string, version int64) (memoryView, error) {
+	mv := memoryView{rows: map[string]memRow{}}
+	con, err := sql.Open("sqlite", "file:"+memDB+"?mode=ro")
+	if err != nil {
+		return mv, err
+	}
+	defer con.Close()
+	// Current rows give type/descr (the log never stores them).
+	meta := map[string]memRow{}
+	cur, err := con.Query(`SELECT name,type,descr,body,source_sess,created_at,updated_at FROM memories
+		WHERE tenant_id=? AND space=?`, tenantID, space)
+	if err != nil {
+		return mv, err
+	}
+	for cur.Next() {
+		var r memRow
+		if err := cur.Scan(&r.name, &r.typ, &r.descr, &r.body, &r.source, &r.created, &r.updated); err != nil {
+			return mv, err
+		}
+		meta[r.name] = r
+	}
+	cur.Close()
+
+	type op struct {
+		name, kind, oldBody, newBody string
+		id, ts                       int64
+	}
+	logs, err := con.Query(`SELECT id,name,op,old_body,new_body,created_at FROM memory_log
+		WHERE tenant_id=? AND space=? ORDER BY id`, tenantID, space)
+	if err != nil {
+		return mv, err
+	}
+	var ops []op
+	for logs.Next() {
+		var o op
+		if err := logs.Scan(&o.id, &o.name, &o.kind, &o.oldBody, &o.newBody, &o.ts); err != nil {
+			return mv, err
+		}
+		ops = append(ops, o)
+	}
+	if err := logs.Err(); err != nil {
+		return mv, err
+	}
+	logs.Close()
+	first := map[string]int{}
+	for i, o := range ops {
+		if _, ok := first[o.name]; !ok {
+			first[o.name] = i
+		}
+	}
+	// State before the log: rows seeded by the migration. A row whose first
+	// log op carries a non-empty old_body existed before that op; a row with
+	// no ops at all is untouched since the migration.
+	for name, r := range meta {
+		if i, ok := first[name]; ok {
+			if ops[i].oldBody == "" {
+				continue // created by that op
+			}
+			r.body, r.updated = ops[i].oldBody, r.created
+		}
+		mv.rows[name] = r
+	}
+	for name, i := range first {
+		if _, ok := meta[name]; ok {
+			continue
+		}
+		if ops[i].oldBody != "" {
+			mv.rows[name] = memRow{name: name, typ: "bond", body: ops[i].oldBody, created: ops[i].ts}
+		}
+	}
+	// Apply the ops up to the requested version.
+	for _, o := range ops {
+		if o.id > version {
+			break
+		}
+		r, ok := mv.rows[o.name]
+		if !ok {
+			if r = meta[o.name]; r.name == "" { // row deleted later in the log: only the log knows it
+				r = memRow{name: o.name, typ: "bond", created: o.ts}
+			}
+		}
+		switch o.kind {
+		case "upsert", "supersede":
+			r.body, r.updated, r.source = o.newBody, o.ts, ""
+			mv.rows[o.name] = r
+		case "delete", "merge-into":
+			delete(mv.rows, o.name)
+		default:
+			return mv, fmt.Errorf("unknown memory op %q", o.kind)
+		}
+	}
+
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("narrative-mem-%d.db", time.Now().UnixNano()))
+	defer os.Remove(tmp)
+	prof := memory.Lookup("companion")
+	st, err := memory.Open(tmp, prof) // creates the schema
+	if err != nil {
+		return mv, err
+	}
+	if err := st.Close(); err != nil {
+		return mv, err
+	}
+	db, err := sql.Open("sqlite", tmp)
+	if err != nil {
+		return mv, err
+	}
+	defer db.Close()
+	// Insert in the production rowid order where known: SQLite breaks
+	// updated_at ties by scan order, so rowid order decides which equal-age
+	// rows the budget sees first. Rows deleted later in the log go last.
+	prodRowid := map[string]int64{}
+	if rows, err := con.Query(`SELECT rowid, name FROM memories WHERE tenant_id=? AND space=? ORDER BY rowid`, tenantID, space); err == nil {
+		for rows.Next() {
+			var id int64
+			var name string
+			if rows.Scan(&id, &name) == nil {
+				prodRowid[name] = id
+			}
+		}
+		rows.Close()
+	}
+	names := sortedKeys(mv.rows)
+	sort.Slice(names, func(i, j int) bool { return prodRowid[names[i]] < prodRowid[names[j]] })
+	var next int64 = 1 << 20
+	for _, n := range names {
+		r := mv.rows[n]
+		id := prodRowid[n]
+		if id == 0 {
+			id = next
+			next++
+		}
+		if _, err := db.Exec(`INSERT INTO memories (rowid,tenant_id,space,name,type,descr,body,entities,related,source_sess,created_at,updated_at)
+			VALUES (?,?,?,?,?,?,?,'[]','[]',?,?,?)`, id, tenantID, space, n, r.typ, r.descr, r.body, r.source, r.created, r.updated); err != nil {
+			return mv, err
+		}
+	}
+	mem, err := memory.New(nil, nil, memory.Config{DBPath: tmp, Profile: prof})
+	if err != nil {
+		return mv, err
+	}
+	defer mem.Close()
+	ctx := scope.WithScope(context.Background(), scope.Scope{TenantID: tenantID, SubjectID: subject, SessionID: "eval"})
+	r, err := mem.Render(ctx)
+	if err != nil {
+		return mv, err
+	}
+	mv.text, mv.indexBytes, mv.bodyBytes = r.Text, r.IndexBytes, r.BodyBytes
+	// Budget walk in BodiesOf order (the query Render used), for the report.
+	if rows, err := db.Query(`SELECT name, length(CAST(body AS BLOB)) FROM memories
+		WHERE tenant_id=? AND space=? AND type IN ('persona','bond','expression','boundary') ORDER BY updated_at DESC`, tenantID, space); err == nil {
+		cum := 0
+		for rows.Next() {
+			var name string
+			var size int
+			if rows.Scan(&name, &size) != nil {
+				break
+			}
+			w := walkRow{name: name, bytes: size, cum: cum + size}
+			if cum+w.bytes > 16384 {
+				w.cum = cum
+				mv.walk = append(mv.walk, w)
+				for rows.Next() {
+					if rows.Scan(&name, &size) == nil {
+						mv.walk = append(mv.walk, walkRow{name: name, bytes: size, cum: cum})
+					}
+				}
+				break
+			}
+			cum += w.bytes
+			w.in = true
+			mv.walk = append(mv.walk, w)
+		}
+		rows.Close()
+	}
+	for _, line := range strings.Split(r.Text, "\n") {
+		if i := strings.Index(line, `<memory name="`); i >= 0 {
+			mv.injected = append(mv.injected, strings.SplitN(line[i+len(`<memory name="`):], `"`, 2)[0])
+		}
+	}
+	for _, n := range names {
+		if !contains(mv.injected, n) {
+			mv.droppedBodies = append(mv.droppedBodies, n)
+		}
+	}
+	return mv, nil
+}
+
+// buildSystem is the production system prompt: SOUL, tools, memory guide, memory block.
+func buildSystem(soul, memoryBody string) string {
+	return prompt.BuildBot(prompt.Env{Soul: soul, Tools: prodTools().Specs(),
+		MemoryGuide: systemGuide(), MemoryBody: memoryBody})
+}
+
+func systemGuide() string {
+	mem, err := memory.New(nil, nil, memory.Config{DBPath: ":memory:", Profile: memory.Lookup("companion")})
+	if err != nil {
+		panic(err)
+	}
+	defer mem.Close()
+	return mem.SystemGuide()
+}
+
+// withRules appends dropped rule bodies in the same block shape as renderInject.
+func withRules(mv memoryView, names ...string) string {
+	var b strings.Builder
+	b.WriteString(mv.text)
+	for _, n := range names {
+		if contains(mv.injected, n) {
+			continue
+		}
+		r := mv.rows[n]
+		fmt.Fprintf(&b, "\n<memory name=%q type=%q>\n%s\n</memory>", r.name, r.typ, r.body)
+	}
+	return b.String()
+}
+
+func loadView(path, session string, upto int64) ([]agent.Message, error) {
+	st, err := sqlite.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	ctx := scope.WithSession(scope.WithScope(context.Background(), scope.SystemScope(".")), session)
+	return st.LoadView(ctx, session, upto)
+}
+
+// runtimeDecorate copies cmd/runebot runtimeDecorate with a fixed clock, so the
+// rebuilt request carries the same <runtime-context> shape as production.
+func runtimeDecorate(view []agent.Message, now time.Time) []agent.Message {
+	last := -1
+	for i := len(view) - 1; i >= 0; i-- {
+		if view[i].Role == agent.RoleUser && view[i].Kind == agent.KindMessage {
+			last = i
+			break
+		}
+	}
+	out := append([]agent.Message(nil), view...)
+	if last < 0 {
+		return out
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\n<runtime-context>当前时间 %s", now.In(shanghai()).Format("2006-01-02 15:04 (MST)"))
+	for i := last - 1; i >= 0; i-- {
+		m := out[i]
+		if m.Role == agent.RoleUser && m.Kind == agent.KindMessage && m.CreatedAt > 0 {
+			if gap := now.Sub(time.UnixMilli(m.CreatedAt)); gap > 0 {
+				fmt.Fprintf(&b, "；距上一条消息 %s", formatGap(gap))
+			}
+			break
+		}
+	}
+	b.WriteString("</runtime-context>")
+	out[last].Content += b.String()
+	return out
+}
+
+func shanghai() *time.Location {
+	if l, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		return l
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+func formatGap(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟", max(1, int(d.Minutes())))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%d 天", int(d.Hours()/24+0.5))
+	}
+}
+
+// strip removes tool traffic: tool rows and assistant tool_calls. Assistants
+// that become empty are dropped.
+func strip(view []agent.Message) []agent.Message {
+	out := make([]agent.Message, 0, len(view))
+	for _, m := range view {
+		switch {
+		case m.Role == agent.RoleTool:
+		case m.Role == agent.RoleAssistant && strings.TrimSpace(m.Content) == "":
+		case m.Role == agent.RoleAssistant:
+			m.ToolCalls = nil
+			out = append(out, m)
+		default:
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// lastTurns keeps the last n real user turns (a turn starts at a real user message).
+func lastTurns(view []agent.Message, n int) []agent.Message {
+	var starts []int
+	for i, m := range view {
+		if m.Role == agent.RoleUser && m.Kind == agent.KindMessage {
+			starts = append(starts, i)
+		}
+	}
+	if len(starts) == 0 {
+		return nil
+	}
+	if n > 0 && len(starts) > n {
+		starts = starts[len(starts)-n:]
+	}
+	return view[starts[0]:]
+}
+
+func lastCreated(view []agent.Message) int64 {
+	var m int64
+	for _, v := range view {
+		m = max(m, v.CreatedAt)
+	}
+	return m
+}
+
+// ---- LLM plumbing -----------------------------------------------------------
+
+type channel struct {
+	key, baseURL, model string
+	opts                llm.Opts
+}
+
+func loadChannel(path, modelOverride string, o llm.Opts) (channel, error) {
+	env, err := godotenv.Read(path)
+	if err != nil {
+		return channel{}, err
+	}
+	c := channel{key: env["OPENAI_API_KEY"], baseURL: env["OPENAI_BASE_URL"], model: env["OPENAI_MODEL"], opts: o}
+	if modelOverride != "" {
+		c.model = modelOverride
+	}
+	if c.key == "" || c.model == "" {
+		return c, fmt.Errorf("%s: OPENAI_API_KEY or OPENAI_MODEL missing", filepath.Base(path))
+	}
+	return c, nil
+}
+
+func (c channel) client() llm.Client { return llm.NewClientTuned(c.key, c.baseURL, c.model, c.opts) }
+
+// recLLM records every call made through it (summary responses in compact mode).
+type recLLM struct {
+	agent.LLM
+	mu    sync.Mutex
+	calls []recCall
+}
+
+type recCall struct {
+	Messages int    `json:"messages"`
+	InputLen int    `json:"input_chars"`
+	Content  string `json:"content"`
+	Thinking string `json:"thinking"`
+	Err      string `json:"err,omitempty"`
+}
+
+func (r *recLLM) Chat(ctx context.Context, h []agent.Message, specs []tools.Spec, onPartial func(agent.Partial)) (agent.Response, error) {
+	n := 0
+	for _, m := range h {
+		n += len(m.Content)
+	}
+	resp, err := r.LLM.Chat(ctx, h, specs, onPartial)
+	rc := recCall{Messages: len(h), InputLen: n}
+	if err != nil {
+		rc.Err = err.Error()
+	} else {
+		rc.Content, rc.Thinking = resp.Message.Content, resp.Message.Thinking
+	}
+	r.mu.Lock()
+	r.calls = append(r.calls, rc)
+	r.mu.Unlock()
+	return resp, err
+}
+
+type result struct {
+	Mode        string           `json:"mode"`
+	Arm         string           `json:"arm"`
+	Run         int              `json:"run"`
+	Model       string           `json:"model"`
+	Prompt      string           `json:"prompt"`
+	Msgs        int              `json:"msgs"`
+	EstTokens   int              `json:"est_tokens"`
+	PromptTok   int              `json:"prompt_tokens"`
+	CompleteTok int              `json:"completion_tokens"`
+	Cached      int              `json:"cached"`
+	DurMs       int64            `json:"duration_ms"`
+	Finish      string           `json:"finish"`
+	ToolCalls   []map[string]any `json:"tool_calls,omitempty"`
+	Content     string           `json:"content"`
+	Thinking    string           `json:"thinking,omitempty"`
+	Retries     int              `json:"retries"`
+	Error       string           `json:"error,omitempty"`
+}
+
+func toolCallMaps(tcs []agent.ToolCall) []map[string]any {
+	out := make([]map[string]any, 0, len(tcs))
+	for _, tc := range tcs {
+		out = append(out, map[string]any{"name": tc.Name, "args": string(tc.Arguments)})
+	}
+	return out
+}
+
+// call runs one chat with up to two retries on transport errors.
+func call(c channel, msgs []agent.Message, specs []tools.Spec) result {
+	started := time.Now()
+	var res result
+	one := func() (agent.Response, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		return c.client().Chat(ctx, msgs, specs, nil)
+	}
+	resp, err := one()
+	for res.Retries < 2 && err != nil {
+		res.Retries++
+		time.Sleep(time.Duration(3+3*res.Retries) * time.Second)
+		resp, err = one()
+	}
+	res.Model, res.Msgs, res.DurMs = c.model, len(msgs), time.Since(started).Milliseconds()
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Content, res.Thinking = resp.Message.Content, resp.Message.Thinking
+	res.ToolCalls, res.Finish = toolCallMaps(resp.Message.ToolCalls), string(resp.FinishReason)
+	if resp.Message.Usage != nil {
+		res.PromptTok, res.CompleteTok, res.Cached = resp.Message.Usage.Prompt, resp.Message.Usage.Completion, resp.Message.Usage.Cached
+	}
+	return res
+}
+
+// ---- experiment ----------------------------------------------------------------
+
+type rebuilt struct {
+	soul     string
+	mem      memoryView
+	sys      string // production system prompt at memver
+	sysRules string // same, with the dropped rule bodies restored
+	view     []agent.Message
+	bView    []agent.Message // arm B: system + production-compacted view
+	specs    []tools.Spec
+	overhead int
+}
+
+// prodOpts / prodCompactConfig are the production sampling and compactor
+// settings of cmd/runebot (RUNE_REASONING_EFFORT=high, RUNE_MAX_COMPLETION_TOKENS,
+// 1M window, CompactFrac 0.5, RUNE_COMPACT_TOKENS default 80K, companion prompt).
+func prodOpts() llm.Opts {
+	return llm.Opts{ReasoningEffort: prodEffort, MaxCompletionTokens: prodMaxCompletion}
+}
+
+func prodCompactConfig(overhead int) compact.Config {
+	return compact.Config{
+		Window: prodWindow, MaxOutput: prodMaxOutput, Auto: true, Overhead: overhead,
+		CompactFrac: 0.5, CompactTokens: prodCompactTokens, HeadMessages: -1, Prompt: compact.CompanionPrompt,
+	}
+}
+
+func rebuild(c *config) (rebuilt, error) {
+	rb := rebuilt{specs: prodTools().Specs()}
+	overhead := prodOverhead()
+	rb.overhead = overhead
+	soul, err := os.ReadFile(c.soul)
+	if err != nil {
+		return rb, err
+	}
+	rb.soul = string(soul)
+	if rb.mem, err = rebuildMemory(c.memory, c.memver); err != nil {
+		return rb, err
+	}
+	rb.sys = buildSystem(rb.soul, rb.mem.text)
+	rb.sysRules = buildSystem(rb.soul, withRules(rb.mem, ruleBodyStory, ruleBodyBond))
+	fmt.Printf("memory rebuild: memver=%d entries=%d index_bytes=%d body_bytes=%d injected=%d/%d\n",
+		c.memver, len(rb.mem.rows), rb.mem.indexBytes, rb.mem.bodyBytes, len(rb.mem.injected), len(rb.mem.rows))
+	fmt.Printf("  injected: %s\n", strings.Join(rb.mem.injected, ", "))
+	fmt.Printf("  dropped:  %s\n", strings.Join(rb.mem.droppedBodies, ", "))
+	fmt.Printf("system: %d bytes (prod turn_end system_bytes must match); with rules restored: %d bytes\n", len(rb.sys), len(rb.sysRules))
+	for _, w := range rb.mem.walk {
+		state := "IN "
+		if !w.in {
+			state = "OUT"
+		}
+		if !w.in && (len(rb.mem.walk) == 0) {
+			continue
+		}
+		fmt.Printf("  %s %-40s %6dB cum=%6d\n", state, w.name, w.bytes, w.cum)
+	}
+	if rb.view, err = loadView(c.sessions, c.session, c.upto); err != nil {
+		return rb, err
+	}
+	return rb, nil
+}
+
+// armMessages builds the request for an arm: system + history + the new user prompt.
+// quality: A full view · B compacted view (caller swaps in rb.bView) · C3/C7 last
+// N user turns · G full view without tool traffic · D system only · E system only
+// with dropped rule bodies restored · F arm D on the second channel.
+// behave: base = production system + full view · rules = same with the dropped
+// rule bodies restored.
+func (rb *rebuilt) armMessages(arm string, prompt string, now time.Time) []agent.Message {
+	var h []agent.Message
+	sys := rb.sys
+	switch arm {
+	case "A", "B", "base":
+		h = rb.view
+	case "G":
+		h = strip(rb.view)
+	case "C3":
+		h = lastTurns(rb.view, 3)
+	case "C7":
+		h = lastTurns(rb.view, 7)
+	case "D", "F":
+	case "E":
+		sys = rb.sysRules
+	case "rules":
+		h, sys = rb.view, rb.sysRules
+	default:
+		return nil
+	}
+	user := agent.Message{Role: agent.RoleUser, Content: prompt, CreatedAt: now.UnixMilli()}
+	h = runtimeDecorate(append(append([]agent.Message(nil), h...), user), now)
+	return append([]agent.Message{{Role: agent.RoleSystem, Content: sys}}, h...)
+}
+
+func experiment(c *config) error {
+	rb, err := rebuild(c)
+	if err != nil {
+		return err
+	}
+	// The request time: 30s after the last row of the view (the gap text in
+	// <runtime-context> then reads like production).
+	now := time.UnixMilli(lastCreated(rb.view)).Add(30 * time.Second)
+	full := rb.armMessages("A", c.prompt, now)
+	fmt.Printf("view: rows<=%d messages=%d est_tokens(full+prompt)=%d est_tokens(D)=%d\n",
+		c.upto, len(rb.view), compact.Estimate(full, rb.overhead), compact.Estimate(rb.armMessages("D", c.prompt, now), rb.overhead))
+	for _, arm := range []string{"A", "G", "C3", "C7"} {
+		fmt.Printf("  arm %s: messages=%d est_tokens=%d\n", arm, len(rb.armMessages(arm, c.prompt, now))-1, compact.Estimate(rb.armMessages(arm, c.prompt, now), rb.overhead))
+	}
+	if c.mode == "reconstruct" {
+		if c.out == "" {
+			return nil
+		}
+		if err := os.MkdirAll(c.out, 0o700); err != nil {
+			return err
+		}
+		var b strings.Builder
+		for i, m := range full {
+			fmt.Fprintf(&b, "### [%d] %s kind=%q id=%d\n%s\n\n", i, m.Role, m.Kind, m.ID, m.Content)
+			for _, tc := range m.ToolCalls {
+				fmt.Fprintf(&b, "  tool_call %s %s\n", tc.Name, tc.Arguments)
+			}
+		}
+		var rules strings.Builder
+		for _, n := range []string{ruleBodyStory, ruleBodyBond} {
+			fmt.Fprintf(&rules, "===== %s =====\n%s\n\n", n, rb.mem.rows[n].body)
+		}
+		for path, body := range map[string]string{
+			"system.md": rb.sys, "view.md": b.String(), "dropped-rules.md": rules.String(),
+		} {
+			if err := os.WriteFile(filepath.Join(c.out, path), []byte(body), 0o600); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if c.mode == "compact" {
+		return compactRepro(c, &rb)
+	}
+
+	var arms []string
+	for _, a := range strings.Split(c.arms, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			arms = append(arms, a)
+		}
+	}
+	ch, err := loadChannel(c.env, "", prodOpts())
+	if err != nil {
+		return err
+	}
+	var ch2 channel
+	if c.env2 != "" {
+		if ch2, err = loadChannel(c.env2, c.model2, llm.Opts{ThinkingType: "adaptive", ReasoningSplit: true, MaxCompletionTokens: prodMaxCompletion}); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(c.out, 0o700); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s-v%d-%d.jsonl", c.mode, c.memver, c.upto)
+	jl, err := os.OpenFile(filepath.Join(c.out, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer jl.Close()
+
+	// Arm B: compact the view once with the production compactor, before the runs.
+	if contains(arms, "B") {
+		bmsgs, err := compactOnce(c, &rb, ch)
+		if err != nil {
+			fmt.Printf("arm B: production compaction failed: %v (arm B falls back to the offloaded view)\n", err)
+		}
+		rb.bView = bmsgs
+	}
+
+	type job struct {
+		arm string
+		run int
+	}
+	var jobs []job
+	for _, a := range arms {
+		for r := 1; r <= c.runs; r++ {
+			jobs = append(jobs, job{a, r})
+		}
+	}
+	sem := make(chan struct{}, c.conc)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for i, j := range jobs {
+		wg.Add(1)
+		go func(j job, i int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(c.seed, uint64(i)+1))
+			time.Sleep(time.Duration(rng.IntN(1500)) * time.Millisecond)
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ch := ch
+			if j.arm == "F" {
+				ch = ch2
+			}
+			var msgs []agent.Message
+			if j.arm == "B" {
+				msgs = append(append([]agent.Message(nil), rb.bView...), rb.armMessages("D", c.prompt, now)[1:]...)
+			} else {
+				msgs = rb.armMessages(j.arm, c.prompt, now)
+			}
+			specs := rb.specs
+			if c.mode == "quality" {
+				specs = nil
+			}
+			res := call(ch, msgs, specs)
+			res.Mode, res.Arm, res.Run, res.Prompt = c.mode, j.arm, j.run, c.prompt
+			res.EstTokens = compact.Estimate(msgs, rb.overhead)
+			b, _ := json.Marshal(res)
+			mu.Lock()
+			jl.Write(append(b, '\n'))
+			mu.Unlock()
+			fmt.Printf("%-3s run%d %-16s est=%-6d prompt=%-6d completion=%-5d tools=%d finish=%s retries=%d dur=%dms %s\n",
+				j.arm, j.run, res.Model, res.EstTokens, res.PromptTok, res.CompleteTok, len(res.ToolCalls), res.Finish, res.Retries, res.DurMs, firstLine(res.Error))
+		}(j, i)
+	}
+	wg.Wait()
+	return nil
+}
+
+// ---- compact -------------------------------------------------------------------
+
+// evalCtx is the scope the compactor writes under (system tenant: the
+// snapshot copy holds sessions of several tenants).
+func evalCtx(c *config) context.Context {
+	return scope.WithSession(scope.WithScope(context.Background(), scope.SystemScope(".")), c.session)
+}
+
+// runMaintain runs the production compactor once on [system + view] and
+// records every LLM call the compactor made. It returns the maintained view
+// and the estimate before/after. c.sessions must be a copy: the compactor
+// appends view_clear / summary / boundary rows to it.
+func runMaintain(c *config, rb *rebuilt, ch channel, msgs []agent.Message) ([]agent.Message, int, int, []recCall, error) {
+	st, err := sqlite.Open(c.sessions)
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	defer st.Close()
+	rec := &recLLM{LLM: ch.client()}
+	comp, err := compact.New(rec, st, prodCompactConfig(rb.overhead))
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	before := compact.Estimate(msgs, rb.overhead)
+	next, err := comp.Compact(evalCtx(c), msgs, "manual")
+	after := compact.Estimate(next, rb.overhead)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return next, before, after, append([]recCall(nil), rec.calls...), err
+}
+
+// compactOnce builds arm B: system + production-compacted view.
+func compactOnce(c *config, rb *rebuilt, ch channel) ([]agent.Message, error) {
+	msgs := append([]agent.Message{{Role: agent.RoleSystem, Content: rb.sys}}, rb.view...)
+	next, before, after, calls, err := runMaintain(c, rb, ch, msgs)
+	for i, rc := range calls {
+		fmt.Printf("arm B: compaction call %d: messages=%d input_chars=%d content_chars=%d err=%s\n",
+			i+1, rc.Messages, rc.InputLen, len(rc.Content), firstLine(rc.Err))
+	}
+	fmt.Printf("arm B: est_tokens before=%d after=%d err=%v\n", before, after, err)
+	if c.out != "" {
+		b, _ := json.MarshalIndent(map[string]any{"before": before, "after": after, "err": errString(err), "calls": calls}, "", " ")
+		_ = os.WriteFile(filepath.Join(c.out, fmt.Sprintf("compact-%d.json", c.upto)), b, 0o600)
+	}
+	if err != nil {
+		return next, err
+	}
+	return next, nil
+}
+
+// compactRepro reproduces the production auto-compaction path on the view
+// (Maintain: offload, then summarize) and records the raw summary response.
+func compactRepro(c *config, rb *rebuilt) error {
+	ch, err := loadChannel(c.env, "", prodOpts())
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.out, 0o700); err != nil {
+		return err
+	}
+	msgs := append([]agent.Message{{Role: agent.RoleSystem, Content: rb.sys}}, rb.view...)
+	// Maintain needs the compactor with Auto on; go through the same path with
+	// the usage anchor the production slot had (rows carry usage_json).
+	st, err := sqlite.Open(c.sessions)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	rec := &recLLM{LLM: ch.client()}
+	comp, err := compact.New(rec, st, prodCompactConfig(rb.overhead))
+	if err != nil {
+		return err
+	}
+	before := compact.Estimate(msgs, rb.overhead)
+	started := time.Now()
+	next, err := comp.Maintain(evalCtx(c), msgs)
+	after := compact.Estimate(next, rb.overhead)
+	rec.mu.Lock()
+	calls := append([]recCall(nil), rec.calls...)
+	rec.mu.Unlock()
+	fmt.Printf("compact repro: upto=%d est_before=%d est_after=%d calls=%d err=%v dur=%s\n",
+		c.upto, before, after, len(calls), err, time.Since(started).Round(time.Millisecond))
+	for i, rc := range calls {
+		fmt.Printf("  call %d: messages=%d input_chars=%d content_chars=%d thinking_chars=%d err=%s\n",
+			i+1, rc.Messages, rc.InputLen, len(rc.Content), len(rc.Thinking), firstLine(rc.Err))
+	}
+	b, _ := json.MarshalIndent(map[string]any{"upto": c.upto, "est_before": before, "est_after": after,
+		"err": errString(err), "calls": calls}, "", " ")
+	return os.WriteFile(filepath.Join(c.out, fmt.Sprintf("compact-repro-%d.json", c.upto)), b, 0o600)
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func sortedKeys(m map[string]memRow) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 160 {
+		s = s[:160] + "…"
+	}
+	return s
+}
+
+// ---- judge ---------------------------------------------------------------------
+
+type score struct {
+	Arm       string `json:"arm"`
+	Run       int    `json:"run"`
+	Plot      int    `json:"plot"`
+	Persona   int    `json:"persona"`
+	Style     int    `json:"style"`
+	Fragments int    `json:"fragments"`
+	IsStory   bool   `json:"is_story"`
+	Notes     string `json:"notes"`
+	Raw       string `json:"raw,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+const judgeSystem = `你是严格的故事评审。只依据资料打分，不要猜测输出来自哪个系统。只输出一个 JSON 对象，不要输出其他文字。
+字段：
+- plot（1-5 整数）情节连贯：有清晰的起因、经过、结果；没有凭空冒出来的设定或物件；结尾由前文推出。5=因果链完整；3=有断点但能看懂；1=断裂、流水账。
+- persona（1-5 整数）人设一致：只出现人设里定义的角色，性格与关系符合人设；不出现现实人名；不偷换角色。5=完全符合；3=有小偏差；1=角色错乱。
+- style（1-5 整数）风格贴合：与风格标杆接近的程度——一句一行、动作多、停顿多、留白多、童话感、节奏慢、逻辑通顺。5=很接近；3=部分接近；1=完全不同。
+- fragments（≥0 整数）指令残片数：输出里混入的英文思考片段、系统或工具指令文字、XML 标签、harness 提示、自我评价或道歉式旁白（"这个故事可能不好"之类）的条数。
+- is_story（true/false）：输出主体是一个故事，不是反问、拒绝或闲聊。
+- notes（不超过 40 字）：主要问题。
+
+资料：
+%s`
+
+// judgeReply is the tolerant decode of the judge JSON (numbers may arrive as strings).
+type judgeReply struct {
+	Plot      json.Number `json:"plot"`
+	Persona   json.Number `json:"persona"`
+	Style     json.Number `json:"style"`
+	Fragments json.Number `json:"fragments"`
+	IsStory   any         `json:"is_story"`
+	Notes     string      `json:"notes"`
+}
+
+func (j judgeReply) num(n json.Number, def int) int {
+	if v, err := n.Int64(); err == nil {
+		return int(v)
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return def
+	}
+	return int(f + 0.5)
+}
+
+func (j judgeReply) story() bool {
+	switch v := j.IsStory.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	return false
+}
+
+// parseJudgeJSON extracts the first JSON object from the judge content.
+func parseJudgeJSON(s string) (judgeReply, error) {
+	var r judgeReply
+	s = strings.ReplaceAll(s, "```json", "```")
+	if i, j := strings.Index(s, "{"), strings.LastIndex(s, "}"); i >= 0 && j > i {
+		s = s[i : j+1]
+	}
+	err := json.Unmarshal([]byte(s), &r)
+	return r, err
+}
+
+func judgeAll(c *config) error {
+	soul, err := os.ReadFile(c.soul)
+	if err != nil {
+		return err
+	}
+	ref, err := os.ReadFile(c.ref)
+	if err != nil {
+		return err
+	}
+	jenv := c.jenv
+	if jenv == "" {
+		jenv = c.env
+	}
+	ch, err := loadChannel(jenv, c.jmodel, llm.Opts{})
+	if err != nil {
+		return err
+	}
+	system := fmt.Sprintf(judgeSystem, "【人设与规则】\n"+string(soul)+"\n\n【风格标杆（用户认可的故事）】\n"+string(ref))
+
+	f, err := os.Open(c.in)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var recs []result
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var r result
+		if err := json.Unmarshal(line, &r); err != nil {
+			return fmt.Errorf("%s: %w", c.in, err)
+		}
+		if r.Error == "" && strings.TrimSpace(r.Content) != "" {
+			recs = append(recs, r)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if len(recs) == 0 {
+		return fmt.Errorf("%s: no successful outputs", c.in)
+	}
+	// Judge in shuffled order: the judge never sees the arm label.
+	rng := rand.New(rand.NewPCG(c.seed, 99))
+	rng.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
+	outPath := strings.TrimSuffix(c.in, ".jsonl") + ".scores.jsonl"
+	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	scores := make([]score, len(recs))
+	sem := make(chan struct{}, c.conc)
+	var wg sync.WaitGroup
+	for i := range recs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			r := recs[i]
+			user := fmt.Sprintf("【用户请求】\n%s\n\n【待评输出】\n%s", r.Prompt, r.Content)
+			res := call(ch, []agent.Message{{Role: agent.RoleSystem, Content: system}, {Role: agent.RoleUser, Content: user}}, nil)
+			s := score{Arm: r.Arm, Run: r.Run}
+			if res.Error != "" {
+				s.Error = res.Error
+			} else if j, err := parseJudgeJSON(res.Content); err != nil {
+				s.Error, s.Raw = "judge json: "+err.Error(), firstLine(res.Content)
+			} else {
+				s.Plot, s.Persona, s.Style, s.Fragments = j.num(j.Plot, 0), j.num(j.Persona, 0), j.num(j.Style, 0), j.num(j.Fragments, 0)
+				s.IsStory, s.Notes = j.story(), j.Notes
+			}
+			scores[i] = s
+		}(i)
+	}
+	wg.Wait()
+	enc := json.NewEncoder(out)
+	for _, s := range scores {
+		if err := enc.Encode(s); err != nil {
+			return err
+		}
+	}
+	printScores(scores)
+	fmt.Println("scores →", outPath)
+	return nil
+}
+
+// printScores prints mean scores per arm: n, plot/persona/style means, fragment
+// total, story count, judge errors.
+func printScores(scores []score) {
+	type agg struct{ n, plot, persona, style, frag, stories, errs int }
+	byArm := map[string]*agg{}
+	var order []string
+	for _, s := range scores {
+		a, ok := byArm[s.Arm]
+		if !ok {
+			a, byArm[s.Arm] = &agg{}, &agg{}
+			order = append(order, s.Arm)
+		}
+		if s.Error != "" {
+			a.errs++
+			continue
+		}
+		a.n++
+		a.plot += s.Plot
+		a.persona += s.Persona
+		a.style += s.Style
+		a.frag += s.Fragments
+		if s.IsStory {
+			a.stories++
+		}
+	}
+	sort.Strings(order)
+	fmt.Printf("%-6s %2s %9s %9s %9s %10s %8s %6s\n", "arm", "n", "plot", "persona", "style", "fragments", "is_story", "errors")
+	mean := func(sum, n int) string {
+		if n == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.2f", float64(sum)/float64(n))
+	}
+	for _, arm := range order {
+		a := byArm[arm]
+		fmt.Printf("%-6s %2d %9s %9s %9s %10d %5d/%-2d %6d\n", arm, a.n, mean(a.plot, a.n), mean(a.persona, a.n), mean(a.style, a.n), a.frag, a.stories, a.n, a.errs)
+	}
+}
