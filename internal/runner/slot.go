@@ -103,8 +103,22 @@ func (s *slot) maybeIdleCompact() {
 // askReq 是一次挂起的权限确认。
 type askReq struct {
 	id     string
-	reply  chan bool // 容量 1，permission.Hook 约定
+	reply  chan bool     // 容量 1，permission.Hook 约定；仅 turn runner 消费
+	done   chan struct{} // Answer/resolveAsk 落定时关闭一次，供取消 watcher 退出
 	expire *time.Timer
+}
+
+// settleAsk 结束一次 ask：停超时、把答复写入 reply、关闭 done。
+// 调用方必须已持有 s.mu，且保证每个 req 只调用一次。
+func settleAsk(req *askReq, ok bool) {
+	if req.expire != nil {
+		req.expire.Stop()
+	}
+	select {
+	case req.reply <- ok:
+	default:
+	}
+	close(req.done)
 }
 
 // newSlot 建槽并启动派发 goroutine。sessionID/subjectID 由调用方先解析。
@@ -296,7 +310,7 @@ func (s *slot) emit(ev Event) {
 func (s *slot) routeAsk(call agent.ToolCall, reason string, seq, total int) <-chan bool {
 	reply := make(chan bool, 1)
 	id := fmt.Sprintf("ask_%d", time.Now().UnixNano())
-	req := &askReq{id: id, reply: reply}
+	req := &askReq{id: id, reply: reply, done: make(chan struct{})}
 
 	s.mu.Lock()
 	s.pendingAsk = req
@@ -314,11 +328,12 @@ func (s *slot) routeAsk(call agent.ToolCall, reason string, seq, total int) <-ch
 		"total":  total,
 	})})
 
+	// watcher 只等槽位取消或 ask 落定，不读 reply：reply 必须只有 turn runner 一个消费者。
 	go func() {
 		select {
 		case <-s.slotCtx.Done():
 			s.resolveAsk(id, false)
-		case <-req.reply:
+		case <-req.done:
 		}
 	}()
 	return reply
@@ -333,11 +348,7 @@ func (s *slot) resolveAsk(id string, ok bool) {
 	}
 	req := s.pendingAsk
 	s.pendingAsk = nil
-	req.expire.Stop()
-	select {
-	case req.reply <- ok:
-	default:
-	}
+	settleAsk(req, ok)
 }
 
 // Submit 把一条外部输入送进槽位：闲时直接跑，忙时排队或拒绝。
@@ -414,11 +425,7 @@ func (m *Manager) Answer(ctx context.Context, key ChatKey, askID string, ok bool
 	}
 	req := s.pendingAsk
 	s.pendingAsk = nil
-	req.expire.Stop()
-	select {
-	case req.reply <- ok:
-	default:
-	}
+	settleAsk(req, ok)
 	return nil
 }
 
