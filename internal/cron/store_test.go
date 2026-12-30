@@ -84,6 +84,27 @@ func TestStoreDurableRoundTrip(t *testing.T) {
 	}
 }
 
+// 从聊天槽位创建的任务必须记下 ChatID，到点才能把结果写回那个会话。
+func TestStoreChatIDStamping(t *testing.T) {
+	s, path := tempStore(t)
+	ctx := scope.WithScope(context.Background(), scope.Scope{
+		TenantID: "local", Workspace: testWorkspace, ChatID: "chat_b",
+	})
+	task, err := s.Add(ctx, Task{
+		Cron: "0 18 * * *", Prompt: "找我聊两句", Recurring: true, Durable: true,
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if task.ChatID != "chat_b" {
+		t.Fatalf("ChatID = %q, want chat_b", task.ChatID)
+	}
+	got := Open(path).FileTasks(ctx)
+	if len(got) != 1 || got[0].ChatID != "chat_b" {
+		t.Fatalf("durable ChatID lost on reload: %+v", got)
+	}
+}
+
 func TestStoreWorkspaceIsolation(t *testing.T) {
 	s, _ := tempStore(t)
 	wsA, wsB := scopedCtx("/ws/a"), scopedCtx("/ws/b")

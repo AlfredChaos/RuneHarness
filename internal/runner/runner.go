@@ -220,6 +220,7 @@ type TurnInput struct {
 	Prompt      string       // 用户输入原文（已经过渠道层剥离，不再含 WS 信封）
 	Display     string       // 落库与回显的展示文本；空则同 Prompt
 	Attachments []agent.Part // 附件分片；nil = 无附件（与旧行为一致）
+	Hidden      bool         // true 时按 KindInject 落库：模型看得到，APP 历史接口不下发
 }
 
 // TurnOutcome 是轮次终局，由 turn_end 事件的 data 携带。

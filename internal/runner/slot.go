@@ -179,12 +179,17 @@ func (s *slot) runTurn(in TurnInput) {
 	// display 仅用于将来的渠道展示差异，当前直接用 Prompt。
 	userMsg := agent.Message{
 		Role:    agent.RoleUser,
+		Kind:    agent.KindMessage,
 		Content: in.Prompt,
 		Parts:   in.Attachments, // nil 透传为 nil：无附件时零行为变化
 		Channel: s.key.Channel,
 		// 内存视图里的消息不经 Store 回读，必须自带落库时刻，否则
 		// runtime-context 的"距上一条消息"会越过它去找库里加载的旧消息。
 		CreatedAt: time.Now().UnixMilli(),
+	}
+	if in.Hidden {
+		// 定时任务 prompt 只给模型看，APP 历史接口会丢掉 KindInject。
+		userMsg.Kind = agent.KindInject
 	}
 	sessCtx := scope.WithSession(s.slotCtx, s.sessionID)
 	if _, err := s.manager.store.Append(sessCtx, userMsg); err != nil {
@@ -506,6 +511,26 @@ func (m *Manager) Active(ctx context.Context, key ChatKey) bool {
 	return s.busy
 }
 
+// AppendAssistant 把一条熊的可见消息写入会话与槽位视图。
+// cron 失败/空输出补说明时用，保证下一轮模型也能看到这条交代。
+func (m *Manager) AppendAssistant(ctx context.Context, key ChatKey, msg agent.Message) error {
+	s, err := m.slotFor(ctx, key)
+	if err != nil {
+		return err
+	}
+	if msg.Role == "" {
+		msg.Role = agent.RoleAssistant
+	}
+	sessCtx := scope.WithSession(s.slotCtx, s.sessionID)
+	if _, err := m.store.Append(sessCtx, msg); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.history = append(s.history, msg)
+	s.mu.Unlock()
+	return nil
+}
+
 // slotFor 取或建槽：惰性解析 binding -> session_id -> LoadHistory -> harness.New。
 func (m *Manager) slotFor(ctx context.Context, key ChatKey) (*slot, error) {
 	m.mu.Lock()
@@ -520,6 +545,7 @@ func (m *Manager) slotFor(ctx context.Context, key ChatKey) (*slot, error) {
 		TenantID:  key.TenantID,
 		Workspace: m.workspace(key),
 		SubjectID: key.SubjectID,
+		ChatID:    key.ChatID,
 	}
 	// 槽位生命周期独立于请求：不能用传入 ctx——它是 HTTP/WS 请求上下文，
 	// 响应一结束就取消，会把槽位一起杀掉。tenant/subject 已经进 sc，

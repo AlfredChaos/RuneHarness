@@ -281,14 +281,14 @@ func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, 
 	}
 	var total int64
 	for _, m := range rows {
-		if !m.Kind.IsControl() {
+		if visibleHistory(m) {
 			total++
 		}
 	}
 	var picked []agent.Message
 	for i := len(rows) - 1; i >= 0; i-- {
 		m := rows[i]
-		if m.Kind.IsControl() || (before > 0 && m.ID >= before) {
+		if !visibleHistory(m) || (before > 0 && m.ID >= before) {
 			continue
 		}
 		picked = append(picked, m)
@@ -309,11 +309,16 @@ func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, 
 		}
 		items = append(items, map[string]any{
 			"i": m.ID, "role": m.Role, "content": m.Content,
-			"thinking":  m.Thinking, // 推理链随历史下发：客户端给已完成的回复挂可展开的思考块
+			"thinking":  m.Thinking,  // 推理链随历史下发：客户端给已完成的回复挂可展开的思考块
 			"timestamp": m.CreatedAt, // unix 毫秒，与 DB created_at 同口径
 		})
 	}
 	return items, hasMore, nextBefore, total, nil
+}
+
+// visibleHistory 是 APP 历史该展示的行：控制行与 hook/cron 注入都不下发。
+func visibleHistory(m agent.Message) bool {
+	return !m.Kind.IsControl() && m.Kind != agent.KindInject
 }
 
 // handleSSE 是事件流的 HTTP 等价物：GET + Last-Event-ID 续传。

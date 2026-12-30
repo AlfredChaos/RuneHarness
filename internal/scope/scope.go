@@ -21,6 +21,7 @@ type Scope struct {
 	SessionID string
 	Workspace string
 	SubjectID string
+	ChatID    string // 外部渠道会话；cron 落盘时记下，到点把结果写回该 chat
 	// System 是特权位：true 时 session/memory 存储层跳过 tenant 过滤。
 	// 只有 SystemScope() 能置位——业务代码和 HTTP 请求路径拿不到这个
 	// 构造器，跨租户遍历被锁在进程装配层。

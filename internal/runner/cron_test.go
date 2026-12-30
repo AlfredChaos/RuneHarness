@@ -1,0 +1,344 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"runeharness/internal/agent"
+	"runeharness/internal/cron"
+	"runeharness/internal/scope"
+	"runeharness/internal/session"
+)
+
+// chatStore 是按 session 隔离的内存库，并记下 chat_bindings，
+// 用来断言 cron 结果落到指定 chat，而不是写进别的会话。
+type chatStore struct {
+	mu       sync.Mutex
+	nextSID  int
+	nextMsg  int64
+	msgs     map[string][]agent.Message
+	bindings map[string]string // tenant/channel/chat -> session
+	subjects map[string]string
+}
+
+func newChatStore() *chatStore {
+	return &chatStore{
+		msgs:     map[string][]agent.Message{},
+		bindings: map[string]string{},
+		subjects: map[string]string{},
+	}
+}
+
+func bindKey(tenant, channel, chatID string) string {
+	return tenant + "/" + channel + "/" + chatID
+}
+
+func (s *chatStore) CreateSession(ctx context.Context, meta session.Meta) (session.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextSID++
+	id := "s" + itoa(s.nextSID)
+	s.msgs[id] = nil
+	return session.Session{ID: id, SubjectID: meta.SubjectID}, nil
+}
+
+func (s *chatStore) Append(ctx context.Context, msg agent.Message) (int64, error) {
+	sc, err := scope.FromContext(ctx)
+	if err != nil || sc.SessionID == "" {
+		return 0, errors.New("append needs session scope")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextMsg++
+	msg.ID = s.nextMsg
+	s.msgs[sc.SessionID] = append(s.msgs[sc.SessionID], msg)
+	return s.nextMsg, nil
+}
+
+func (s *chatStore) LoadHistory(ctx context.Context, sid string) ([]agent.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]agent.Message(nil), s.msgs[sid]...), nil
+}
+
+func (s *chatStore) GetBinding(ctx context.Context, tenant, channel, chatID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bindings[bindKey(tenant, channel, chatID)], nil
+}
+
+func (s *chatStore) UpsertBinding(ctx context.Context, tenant, channel, chatID, sessionID, subjectID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bindings[bindKey(tenant, channel, chatID)] = sessionID
+	s.subjects[bindKey(tenant, channel, chatID)] = subjectID
+	return sessionID, nil
+}
+
+func (s *chatStore) history(tenant, channel, chatID string) []agent.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sid := s.bindings[bindKey(tenant, channel, chatID)]
+	return append([]agent.Message(nil), s.msgs[sid]...)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [12]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+type cronHarness struct {
+	store  *chatStore
+	mu     sync.Mutex
+	runs   int
+	inputs []string
+	reply  string
+	fail   error
+	empty  bool
+}
+
+func (h *cronHarness) harness() Harness {
+	return Harness{
+		New: func(ctx context.Context, emit func(Event), ask func(agent.ToolCall, string, int, int) <-chan bool) (TurnRunner, error) {
+			return func(ctx context.Context, hist []agent.Message) ([]agent.Message, error) {
+				h.mu.Lock()
+				h.runs++
+				if n := len(hist); n > 0 {
+					h.inputs = append(h.inputs, hist[n-1].Content)
+				}
+				reply, fail, empty := h.reply, h.fail, h.empty
+				h.mu.Unlock()
+				if fail != nil {
+					return hist, fail
+				}
+				if empty {
+					return hist, nil
+				}
+				msg := agent.Message{Role: agent.RoleAssistant, Content: reply}
+				if _, err := h.store.Append(ctx, msg); err != nil {
+					return hist, err
+				}
+				return append(hist, msg), nil
+			}, nil
+		},
+	}
+}
+
+func (h *cronHarness) runCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.runs
+}
+
+func waitIdle(t *testing.T, mgr *Manager, key ChatKey) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mgr.Active(context.Background(), key) {
+			// Submit 是异步起链：先等到 busy，再等到结束。这里给调度一点时间。
+			time.Sleep(20 * time.Millisecond)
+			if !mgr.Active(context.Background(), key) {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("chat did not become idle")
+}
+
+func waitRuns(t *testing.T, h *cronHarness, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.runCount() >= n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("agent runs = %d, want >= %d", h.runCount(), n)
+}
+
+func newCronFixture(t *testing.T, h *cronHarness) (*Manager, *cron.Scheduler, *cron.Store, *CronRunner) {
+	t.Helper()
+	store := h.store
+	mgr := NewManager(Config{Workspace: "/tmp/rune-cron-ws"}, h.harness(), store, store)
+	cstore := cron.Open(filepath.Join(t.TempDir(), "cron_tasks.json"))
+	now := time.Date(2024, 6, 3, 10, 0, 0, 0, time.UTC)
+	sched := cron.NewScheduler(cstore, scope.WithScope(context.Background(), scope.Scope{
+		TenantID: "local", Workspace: "/tmp/rune-cron-ws",
+	}), cron.Config{
+		LockPath: filepath.Join(t.TempDir(), "sched.lock"),
+		Now:      func() time.Time { return now },
+	})
+	runner := NewCronRunner(mgr, sched, store, CronRunnerConfig{
+		Channel:        "bear",
+		FallbackTenant: "local",
+		ListChats: func(tenant string) []ChatKey {
+			return []ChatKey{{TenantID: tenant, Channel: "bear", ChatID: "main", SubjectID: "alice"}}
+		},
+	})
+	return mgr, sched, cstore, runner
+}
+
+func lastAssistant(msgs []agent.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == agent.RoleAssistant && strings.TrimSpace(msgs[i].Content) != "" {
+			return msgs[i].Content
+		}
+	}
+	return ""
+}
+
+func visibleUserContents(msgs []agent.Message) []string {
+	var out []string
+	for _, m := range msgs {
+		if m.Role == agent.RoleUser && m.Kind == agent.KindMessage {
+			out = append(out, m.Content)
+		}
+	}
+	return out
+}
+
+// 到点触发必须跑一轮 agent，并把熊的回复写进任务所属 chat；
+// 任务 prompt 不得作为普通用户消息出现在会话里。
+func TestCronFireRunsAgentAndWritesChatMessage(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "傍晚好，下班了吗？"}
+	mgr, _, _, cr := newCronFixture(t, h)
+
+	ev := cron.Event{Task: cron.Task{
+		ID: "job1", Prompt: "现在是傍晚六点，找我聊两句",
+		Tenant: "local", ChatID: "main",
+	}}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	key := ChatKey{TenantID: "local", Channel: "bear", ChatID: "main", SubjectID: "alice"}
+	waitIdle(t, mgr, key)
+
+	if h.runCount() != 1 {
+		t.Fatalf("agent runs = %d, want 1", h.runCount())
+	}
+	if len(h.inputs) != 1 || !strings.Contains(h.inputs[0], "找我聊两句") {
+		t.Fatalf("agent input should carry the task prompt, got %q", h.inputs)
+	}
+	msgs := store.history("local", "bear", "main")
+	if got := lastAssistant(msgs); got != "傍晚好，下班了吗？" {
+		t.Fatalf("assistant chat message = %q, history=%+v", got, msgs)
+	}
+	for _, c := range visibleUserContents(msgs) {
+		if strings.Contains(c, "找我聊两句") {
+			t.Fatalf("prompt must not appear as a visible user message: %q", c)
+		}
+	}
+}
+
+// 错过的一次性任务保持「先问用户」：agent 输入带 missed 标记，
+// 不得把原 prompt 当普通到点任务直接执行。
+func TestCronMissedAsksInChat(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "有一条定时任务错过了，要现在补跑吗？"}
+	mgr, _, _, cr := newCronFixture(t, h)
+
+	notice := "The following one-shot scheduled task was missed\nDo NOT execute these prompts yet. First ask the user whether to run each one now"
+	ev := cron.Event{Task: cron.Task{ID: "missed", Prompt: notice, Tenant: "local"}, Missed: true}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+
+	if len(h.inputs) != 1 || !strings.Contains(h.inputs[0], `missed="true"`) {
+		t.Fatalf("missed fire must keep ask-first semantics, input=%q", h.inputs)
+	}
+	if !strings.Contains(h.inputs[0], "Do NOT execute") {
+		t.Fatalf("missed notice missing from agent input: %q", h.inputs)
+	}
+	msgs := store.history("local", "bear", "main")
+	if got := lastAssistant(msgs); !strings.Contains(got, "要现在补跑吗") {
+		t.Fatalf("chat should contain the bear asking the user, got %q", got)
+	}
+}
+
+// 运行失败时 chat 里必须留下一条熊的说明，不能静默。
+func TestCronFailureWritesNotice(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, fail: errors.New("llm unavailable")}
+	mgr, _, _, cr := newCronFixture(t, h)
+
+	ev := cron.Event{Task: cron.Task{ID: "job1", Prompt: "找我聊两句", Tenant: "local", ChatID: "main"}}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+
+	msgs := store.history("local", "bear", "main")
+	got := lastAssistant(msgs)
+	if got == "" {
+		t.Fatalf("failure must leave a chat message, history=%+v", msgs)
+	}
+	if strings.Contains(got, "找我聊两句") {
+		t.Fatalf("failure notice must not echo the prompt: %q", got)
+	}
+}
+
+// 空输出同样要落一条说明，避免聊天列表看起来像没发生过。
+func TestCronEmptyOutputWritesNotice(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, empty: true}
+	mgr, _, _, cr := newCronFixture(t, h)
+
+	ev := cron.Event{Task: cron.Task{ID: "job1", Prompt: "找我聊两句", Tenant: "local", ChatID: "main"}}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+
+	if got := lastAssistant(store.history("local", "bear", "main")); got == "" {
+		t.Fatal("empty agent output must leave a chat message")
+	}
+}
+
+// 任务带着 ChatID 时，结果必须进那个 chat，不能误写入默认 main。
+func TestCronFireRoutesToTaskChat(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "只出现在目标会话"}
+	mgr, _, _, cr := newCronFixture(t, h)
+	cr.cfg.ListChats = func(tenant string) []ChatKey {
+		return []ChatKey{
+			{TenantID: tenant, Channel: "bear", ChatID: "main", SubjectID: "alice"},
+			{TenantID: tenant, Channel: "bear", ChatID: "chat_b", SubjectID: "alice"},
+		}
+	}
+
+	ev := cron.Event{Task: cron.Task{ID: "job1", Prompt: "hello", Tenant: "local", ChatID: "chat_b"}}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "chat_b"})
+
+	if got := lastAssistant(store.history("local", "bear", "chat_b")); got != "只出现在目标会话" {
+		t.Fatalf("target chat missing reply: %q", got)
+	}
+	if got := lastAssistant(store.history("local", "bear", "main")); got != "" {
+		t.Fatalf("default chat must stay empty, got %q", got)
+	}
+}

@@ -134,31 +134,25 @@ func main() {
 
 	bgm := bgtask.New(filepath.Join(filepath.Dir(dbPath), "tasks"))
 
-	// cron 持久化任务随 workspace；属主锁同 CLI 语义。触发时写一条通知
-	// 进 outbox（ALF-133）：空闲 chat 不会被 Drain 唤醒，App 靠轮询弹窗。
+	// cron 持久化任务随 workspace；属主锁同 CLI 语义。到点后由 CronRunner
+	// 拉起一轮 agent，结果写入对应 chat。notify outbox 不再写 cron 事件。
 	cronStore := cron.Open(filepath.Join(filepath.Dir(dbPath), "cron_tasks.json"))
 	var cronSched *cron.Scheduler
+	var cronRun *runner.CronRunner
 	if cfg.Cron && cronStore != nil {
 		// 调度器以部署唯一租户 + 进程 workspace 看任务（FileTasks/Remove
 		// 都按 scope 过滤），与 durable 任务落盘打标一致才能点火/焚毁。
 		// 调度器跑在 system scope：枚举全租户任务，点火时按任务自带
-		// tenant 路由通知；fallbackTenant 只用于任务缺 tenant 的遗留数据。
+		// tenant 路由到对应 chat；fallbackTenant 只用于任务缺 tenant 的遗留数据。
 		cronCtx := scope.WithScope(context.Background(), gwScope)
 		cronSched = cron.NewScheduler(cronStore, cronCtx, cron.Config{
 			LockPath: filepath.Join(filepath.Dir(dbPath), cron.LockFileName(wd)),
-			OnFire: func(ev cron.Event) {
-				t := ev.Task
-				tenant := t.Tenant
-				if tenant == "" {
-					tenant = fallbackTenant // session/遗留任务缺租户：兜底归属
+			OnFire: cronFireHandler(fallbackTenant, func(cron.Event) {
+				if cronRun != nil {
+					cronRun.Kick()
 				}
-				if _, err := store.PushNotification(context.Background(),
-					tenant, "cron", cronNoticeTitle(t), t.Prompt); err != nil {
-					slog.Warn("notify: cannot persist cron notification", "task", t.ID, "err", err)
-				}
-			},
+			}),
 		})
-		go cronSched.Run(context.Background())
 	}
 
 	// 记忆层：dream 提取可换轻量模型，默认复用主模型。
@@ -335,7 +329,9 @@ func main() {
 					sub.Hooks.OnPreChat(subBreaker.Nag)
 				}
 			}
-			ah := &runner.AgentHarness{Agent: a, Store: store, BgMgr: bgm, CronSched: cronSched}
+			// cron 由 CronRunner 在空闲 chat 上单独开一轮，不在用户轮里 Drain，
+			// 避免把定时 prompt 混进用户正在进行的对话。
+			ah := &runner.AgentHarness{Agent: a, Store: store, BgMgr: bgm}
 			tr, err := ah.New(slotCtx, emit, ask)
 			if err != nil {
 				return nil, err
@@ -411,6 +407,34 @@ func main() {
 		},
 	}, store, store)
 
+	if cronSched != nil {
+		cronRun = runner.NewCronRunner(mgr, cronSched, store, runner.CronRunnerConfig{
+			Channel:        "bear",
+			FallbackTenant: fallbackTenant,
+			ListChats: func(tenant string) []runner.ChatKey {
+				rows, err := store.ListByTenant(context.Background(), tenant, "bear")
+				if err != nil {
+					slog.Warn("cron: list chats failed", "tenant", tenant, "err", err)
+					return nil
+				}
+				out := make([]runner.ChatKey, 0, len(rows))
+				for _, row := range rows {
+					cid, _ := row["chat_id"].(string)
+					sub, _ := row["subject_id"].(string)
+					if cid == "" {
+						continue
+					}
+					out = append(out, runner.ChatKey{
+						TenantID: tenant, Channel: "bear", ChatID: cid, SubjectID: sub,
+					})
+				}
+				return out
+			},
+		})
+		go cronRun.Run(context.Background())
+		go cronSched.Run(context.Background())
+	}
+
 	// 空闲压缩巡视：槽位静默满 15min 且用量过提醒线时后台 Compact（plan §1.5）。
 	go mgr.WatchIdle(context.Background())
 
@@ -485,21 +509,13 @@ func warnPostBudget(cfg compact.Config, system string) {
 	}
 }
 
-// cronNoticeTitle 从任务 prompt 提炼通知标题：首个非空行截 24 字，
-// 空 prompt 回落「定时任务」。
-func cronNoticeTitle(t cron.Task) string {
-	for _, line := range strings.Split(t.Prompt, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+// cronFireHandler 是调度器 OnFire：只唤醒投递，不写 notify outbox。
+func cronFireHandler(_ string, dispatch func(cron.Event)) func(cron.Event) {
+	return func(ev cron.Event) {
+		if dispatch != nil {
+			dispatch(ev)
 		}
-		r := []rune(line)
-		if len(r) > 24 {
-			return string(r[:24]) + "…"
-		}
-		return line
 	}
-	return "定时任务"
 }
 
 // runtimeDecorate 是当前用户消息的请求级装饰：在末尾追加

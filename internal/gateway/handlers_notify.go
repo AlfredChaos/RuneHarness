@@ -1,5 +1,5 @@
 // 通知与定时任务端点（ALF-133）：App 轮询拉通知/ack，会话页外展示
-// cron 任务清单。通知由 cron 调度器在任务触发时写入 outbox。
+// cron 任务清单。cron 触发改为服务端跑一轮 agent 并写入 chat，不再进 outbox。
 package gateway
 
 import (
