@@ -33,6 +33,7 @@ type Task struct {
 	Recurring bool       `json:"recurring"`           // true 周期触发；false 触发一次后自动删除
 	Workspace string     `json:"workspace"`           // durable 任务的归属 workspace（调度器只点火本 workspace 的）
 	Tenant    string     `json:"tenant"`              // 归属租户（本地恒 local）
+	ChatID    string     `json:"chatId,omitempty"`    // 创建时所在 chat；空则点火时回落到该租户最近会话
 	CreatedAt time.Time  `json:"createdAt"`           // 锚点：漏跑检测与首次点火时间计算
 	LastFired *time.Time `json:"lastFired,omitempty"` // 最近一次点火时间，重启后据此重排周期任务
 
@@ -218,6 +219,9 @@ func (s *Store) Add(ctx context.Context, t Task) (Task, error) {
 	// 不打标会让所有 session 任务在端点上不可见（装配方 List 虽返回它们，
 	// handler 全部滤掉）。durable 的 scope 必填校验在上面已做。
 	t.Tenant, t.Workspace = sc.TenantID, sc.Workspace
+	if t.ChatID == "" {
+		t.ChatID = sc.ChatID
+	}
 	if !t.Durable {
 		s.mu.Lock()
 		s.session = append(s.session, t)

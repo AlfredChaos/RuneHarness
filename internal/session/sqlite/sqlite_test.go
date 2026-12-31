@@ -279,8 +279,8 @@ func TestResumeAcrossReopen(t *testing.T) {
 	}
 }
 
-// ListByTenant 的 count = 绑定会话内非控制消息条数（与 /history 口径一致），
-// 控制行不计、无消息的绑定为 0。
+// ListByTenant 的 count = 绑定会话内 APP 可见消息条数（与 /history 口径一致）：
+// 控制行与 KindInject 不计、无消息的绑定为 0。
 func TestListByTenantCount(t *testing.T) {
 	s := open(t)
 	ssn := mustCreate(t, s, "t1", session.Meta{Kind: session.KindMain})
@@ -290,7 +290,7 @@ func TestListByTenantCount(t *testing.T) {
 		{Role: agent.RoleUser, Content: "hi"},
 		{Role: agent.RoleAssistant, Content: "hello"},
 		{Role: agent.RoleUser, Kind: agent.KindTurnEnd, Content: "{}"}, // 控制行不计
-		{Role: agent.RoleUser, Kind: agent.KindInject, Content: "nag"}, // inject 非控制，计
+		{Role: agent.RoleUser, Kind: agent.KindInject, Content: "nag"}, // inject 对 APP 隐藏，不计
 		{Role: agent.RoleUser, Kind: agent.KindSummary, Content: "摘要"}, // 摘要进形态，计
 	} {
 		if _, err := s.Append(ctx, m); err != nil {
@@ -322,11 +322,45 @@ func TestListByTenantCount(t *testing.T) {
 		}
 		counts[r["chat_id"].(string)] = c
 	}
-	if counts["c1"] != 4 {
-		t.Fatalf("c1 count = %d, want 4", counts["c1"])
+	if counts["c1"] != 3 {
+		t.Fatalf("c1 count = %d, want 3", counts["c1"])
 	}
 	if counts["c2"] != 0 {
 		t.Fatalf("c2 count = %d, want 0", counts["c2"])
+	}
+}
+
+// 隐藏 inject 不得抬高 /v1/chats 的 count，否则会话列表会泄漏不可见消息。
+func TestListByTenantCountIgnoresHiddenInject(t *testing.T) {
+	s := open(t)
+	ssn := mustCreate(t, s, "t1", session.Meta{Kind: session.KindMain})
+	ctx := ctxFor("t1", ssn.ID)
+	if _, err := s.Append(ctx, agent.Message{Role: agent.RoleAssistant, Content: "傍晚好"}); err != nil {
+		t.Fatalf("Append assistant: %v", err)
+	}
+	bctx := ctxFor("t1", "")
+	if _, err := s.UpsertBinding(bctx, "t1", "bear", "c1", ssn.ID, "u1"); err != nil {
+		t.Fatalf("UpsertBinding: %v", err)
+	}
+	before, err := s.ListByTenant(bctx, "t1", "bear")
+	if err != nil {
+		t.Fatalf("ListByTenant before: %v", err)
+	}
+	if len(before) != 1 || before[0]["count"].(int64) != 1 {
+		t.Fatalf("count before inject = %+v, want 1", before)
+	}
+	if _, err := s.Append(ctx, agent.Message{
+		Role: agent.RoleUser, Kind: agent.KindInject,
+		Content: "<scheduled_task id=\"job1\">找我聊两句</scheduled_task>",
+	}); err != nil {
+		t.Fatalf("Append inject: %v", err)
+	}
+	after, err := s.ListByTenant(bctx, "t1", "bear")
+	if err != nil {
+		t.Fatalf("ListByTenant after: %v", err)
+	}
+	if len(after) != 1 || after[0]["count"].(int64) != 1 {
+		t.Fatalf("hidden inject must not increase count: %+v", after)
 	}
 }
 

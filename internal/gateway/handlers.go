@@ -259,8 +259,8 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 // history 取一页历史：chat -> session -> LoadRawHistory 按行 id 倒序，
 // 翻回正序返回。before=0 拉最新一页；limit<=0 或 >200 钳到 50。
-// total 是该会话非控制行总数（与 /v1/chats 的 count 同口径），
-// 供客户端展示"共同回忆"条数；不用 maxI+1 兜底（rowid 不连续）。
+// total 是该会话 APP 可见行总数（跳过控制行与 KindInject，与 /v1/chats
+// 的 count 同口径），供客户端展示"共同回忆"条数；不用 maxI+1 兜底（rowid 不连续）。
 func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, limit int) ([]map[string]any, bool, int64, int64, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -281,14 +281,14 @@ func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, 
 	}
 	var total int64
 	for _, m := range rows {
-		if !m.Kind.IsControl() {
+		if visibleHistory(m) {
 			total++
 		}
 	}
 	var picked []agent.Message
 	for i := len(rows) - 1; i >= 0; i-- {
 		m := rows[i]
-		if m.Kind.IsControl() || (before > 0 && m.ID >= before) {
+		if !visibleHistory(m) || (before > 0 && m.ID >= before) {
 			continue
 		}
 		picked = append(picked, m)
@@ -309,11 +309,16 @@ func (s *Server) history(ctx context.Context, key runner.ChatKey, before int64, 
 		}
 		items = append(items, map[string]any{
 			"i": m.ID, "role": m.Role, "content": m.Content,
-			"thinking":  m.Thinking, // 推理链随历史下发：客户端给已完成的回复挂可展开的思考块
+			"thinking":  m.Thinking,  // 推理链随历史下发：客户端给已完成的回复挂可展开的思考块
 			"timestamp": m.CreatedAt, // unix 毫秒，与 DB created_at 同口径
 		})
 	}
 	return items, hasMore, nextBefore, total, nil
+}
+
+// visibleHistory 是 APP 历史该展示的行：控制行与 hook/cron 注入都不下发。
+func visibleHistory(m agent.Message) bool {
+	return !m.Kind.IsControl() && m.Kind != agent.KindInject
 }
 
 // handleSSE 是事件流的 HTTP 等价物：GET + Last-Event-ID 续传。
