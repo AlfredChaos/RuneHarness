@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"runeharness/internal/scope"
 )
 
 // SessionTitle 读会话当前标题；会话不存在返回 ErrNotFound。
@@ -25,6 +27,25 @@ func (s *Store) SessionTitle(ctx context.Context, sessionID string) (string, err
 		return "", fmt.Errorf("%w: %s", ErrNotFound, sessionID)
 	}
 	return title, err
+}
+
+// SessionSubject 读会话的 subject 归属（sessions.subject_id）；会话不存在
+// 返回 ErrNotFound。cron 轮解析记忆 scope 时以会话为准，chat_bindings 上的
+// subject_id 只作旧数据兜底（issue #9）。
+func (s *Store) SessionSubject(ctx context.Context, sessionID string) (string, error) {
+	sc, err := scope.FromContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := s.checkTenant(ctx, sc, sessionID); err != nil {
+		return "", err
+	}
+	var subject string
+	err = s.db.QueryRowContext(ctx, `SELECT subject_id FROM sessions WHERE id = ?`, sessionID).Scan(&subject)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: %s", ErrNotFound, sessionID)
+	}
+	return subject, err
 }
 
 // SetTitle 覆盖写会话标题（AI 命名与手动改名共用）；会话不存在返回 ErrNotFound。

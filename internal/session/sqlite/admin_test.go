@@ -63,6 +63,49 @@ func TestSessionTitleRoundtrip(t *testing.T) {
 	}
 }
 
+// CreateSession 返回的 Session 必须带 subject：slot 建绑定时用它的
+// SubjectID 写 chat_bindings.subject_id，丢了会让 cron 轮读到空 space（#9）。
+func TestCreateSessionReturnsSubject(t *testing.T) {
+	s := open(t)
+	ssn, err := s.CreateSession(ctxFor("t1", ""), session.Meta{
+		Kind: session.KindMain, Title: "bear:main", SubjectID: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ssn.SubjectID != "app" {
+		t.Fatalf("CreateSession returned SubjectID = %q, want app", ssn.SubjectID)
+	}
+	if got, err := s.SessionSubject(ctxFor("t1", ssn.ID), ssn.ID); err != nil || got != "app" {
+		t.Fatalf("SessionSubject = %q, %v; want app", got, err)
+	}
+	if _, err := s.SessionSubject(ctxFor("t2", ssn.ID), ssn.ID); !errors.Is(err, ErrCrossTenant) {
+		t.Fatalf("cross-tenant SessionSubject err = %v, want ErrCrossTenant", err)
+	}
+}
+
+// chat_bindings.subject_id 为空而 sessions.subject_id=app 时，ListByTenant
+// 必须返回 app（cron 轮经它解析记忆空间，#9）。
+func TestListByTenantUsesSessionSubjectWhenBindingEmpty(t *testing.T) {
+	s := open(t)
+	ssn, err := s.CreateSession(ctxFor("t1", ""), session.Meta{
+		Kind: session.KindMain, Title: "bear:main", SubjectID: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertBinding(ctxFor("t1", ""), "t1", "bear", "main", ssn.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ListByTenant(context.Background(), "t1", "bear")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0]["subject_id"] != "app" {
+		t.Fatalf("ListByTenant subject = %v, want app", rows)
+	}
+}
+
 func TestListByTenantCarriesTitle(t *testing.T) {
 	s := open(t)
 	sid := seedChat(t, s, "t1", "bear", "main", "晚饭推荐")

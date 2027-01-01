@@ -103,7 +103,7 @@ func (c *CronRunner) Handle(ctx context.Context, ev cron.Event) error {
 	if c == nil || c.mgr == nil {
 		return fmt.Errorf("cron runner: not configured")
 	}
-	key := c.resolve(ev)
+	key := c.resolve(ctx, ev)
 	if err := c.waitIdle(ctx, key); err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func (c *CronRunner) Handle(ctx context.Context, ev cron.Event) error {
 	return nil
 }
 
-func (c *CronRunner) resolve(ev cron.Event) ChatKey {
+func (c *CronRunner) resolve(ctx context.Context, ev cron.Event) ChatKey {
 	tenant := ev.Task.Tenant
 	if tenant == "" {
 		tenant = c.cfg.FallbackTenant
@@ -153,7 +153,32 @@ func (c *CronRunner) resolve(ev cron.Event) ChatKey {
 	if chatID == "" {
 		chatID = "main"
 	}
-	return ChatKey{TenantID: tenant, Channel: c.cfg.Channel, ChatID: chatID, SubjectID: subject}
+	key := ChatKey{TenantID: tenant, Channel: c.cfg.Channel, ChatID: chatID, SubjectID: subject}
+	// chat_bindings.subject_id 可能为空（旧数据，issue #9）；此时按绑定
+	// session 的 sessions.subject_id 兜底，避免回落到 subject/local-user
+	// 空空间、cron 轮看不到用户记忆。
+	if key.SubjectID == "" {
+		key.SubjectID = c.sessionSubject(ctx, key)
+	}
+	return key
+}
+
+// sessionSubject 从会话上的 subject 归属解析缺失的 ChatKey.SubjectID。
+func (c *CronRunner) sessionSubject(ctx context.Context, key ChatKey) string {
+	sid := c.sessionID(ctx, key)
+	if sid == "" || c.store == nil {
+		return ""
+	}
+	r, ok := c.store.(SessionSubjectResolver)
+	if !ok {
+		return ""
+	}
+	sub, err := r.SessionSubject(c.scoped(ctx, key, sid), sid)
+	if err != nil {
+		slog.Warn("cron: resolve session subject failed", "chat", key.ChatID, "session", sid, "err", err)
+		return ""
+	}
+	return sub
 }
 
 func (c *CronRunner) submitWhenFree(ctx context.Context, key ChatKey, in TurnInput) error {
@@ -230,9 +255,13 @@ func (c *CronRunner) sessionID(ctx context.Context, key ChatKey) string {
 }
 
 func (c *CronRunner) scoped(ctx context.Context, key ChatKey, sid string) context.Context {
+	ws := ""
+	if c.mgr != nil {
+		ws = c.mgr.cfg.Workspace
+	}
 	return scope.WithSession(scope.WithScope(ctx, scope.Scope{
 		TenantID: key.TenantID, SubjectID: key.SubjectID,
-		Workspace: c.mgr.cfg.Workspace, ChatID: key.ChatID, SessionID: sid,
+		Workspace: ws, ChatID: key.ChatID, SessionID: sid,
 	}), sid)
 }
 

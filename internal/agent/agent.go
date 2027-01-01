@@ -118,6 +118,102 @@ type RequestLogger interface {
 	LogRequest(ctx context.Context, r RequestLog) error
 }
 
+// 每轮工具预算（issue #14）：硬上限优先于提示词，模型无视提示时由循环
+// 直接收口。maxToolCallsPerTurn 统计本轮收到的全部 tool_call 尝试（含被
+// 拒绝的）；maxToolErrorsPerTool 是同一工具连续失败达到阈值后本轮禁用的
+// 次数。
+const (
+	maxToolCallsPerTurn  = 4
+	maxToolErrorsPerTool = 2
+)
+
+// turnBudget 追踪单次 Run 的工具调用预算、重复调用与连续错误。
+type turnBudget struct {
+	calls     int
+	seen      map[string]bool
+	errStreak map[string]int
+	disabled  map[string]bool
+	toolsOff  bool // 触顶/重复后下一请求 tools=nil，强制模型给出最终回复
+}
+
+func newTurnBudget() *turnBudget {
+	return &turnBudget{
+		seen:      map[string]bool{},
+		errStreak: map[string]int{},
+		disabled:  map[string]bool{},
+	}
+}
+
+// specs 返回下一次 Chat 的工具清单：触顶后为 nil（强制收口）；否则剔除
+// 本轮已禁用的工具。全部工具都被禁用时也返回 nil。
+func (b *turnBudget) specs(reg *tools.Registry) []tools.Spec {
+	if b.toolsOff {
+		return nil
+	}
+	all := reg.Specs()
+	if len(b.disabled) == 0 {
+		return all
+	}
+	out := make([]tools.Spec, 0, len(all))
+	for _, s := range all {
+		if !b.disabled[s.Name] {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// check 判断一次 tool_call 是否允许执行；非空返回值是回填给模型的拒绝
+// 原因。重复同参数调用或触顶会关闭本轮工具面（toolsOff），让下一次请求
+// 以 tools=nil 收口。
+func (b *turnBudget) check(tc ToolCall) string {
+	if b.toolsOff {
+		return "error: tool use is closed for this turn after the tool loop stopped — " +
+			"answer directly with what you have."
+	}
+	if b.calls >= maxToolCallsPerTurn {
+		b.toolsOff = true
+		return fmt.Sprintf("error: tool call limit (%d) reached for this turn — "+
+			"answer directly with what you have; do not call more tools.", maxToolCallsPerTurn)
+	}
+	b.calls++
+	if b.calls >= maxToolCallsPerTurn {
+		b.toolsOff = true
+	}
+	if b.disabled[tc.Name] {
+		return fmt.Sprintf("error: %s is disabled for the rest of this turn after repeated errors — "+
+			"answer with what you have or use a different tool.", tc.Name)
+	}
+	k := tc.Name + "\x00" + string(tc.Arguments)
+	if b.seen[k] {
+		b.toolsOff = true
+		return fmt.Sprintf("error: duplicate call to %s with identical arguments in this turn — "+
+			"the tool loop is stopped; change approach or answer directly with what you have.", tc.Name)
+	}
+	b.seen[k] = true
+	return ""
+}
+
+// observe 按结果更新连续错误计数；同一工具连续失败达到阈值后本轮禁用，
+// 并把错误文案改写成可执行提示（不再让模型反复重试）。
+func (b *turnBudget) observe(tc ToolCall, result string, isErr bool) (string, bool) {
+	if !isErr {
+		b.errStreak[tc.Name] = 0
+		return result, false
+	}
+	b.errStreak[tc.Name]++
+	if b.errStreak[tc.Name] < maxToolErrorsPerTool {
+		return result, true
+	}
+	b.disabled[tc.Name] = true
+	return fmt.Sprintf("error: %s failed %d times in a row and is disabled for the rest of this turn — "+
+		"stop retrying it; answer with what you have or use a different tool. Last error: %s",
+		tc.Name, b.errStreak[tc.Name], result), true
+}
+
 // CompactToolName 是模型侧 compact 工具名：loop 对它特判（4.7），
 // 不经 Registry 执行。
 const CompactToolName = "compact"
@@ -184,6 +280,7 @@ func (e *InterruptedError) Error() string { return "interrupted" }
 // 例外：*MaxStepsError / *InterruptedError 时 history 为部分进度，
 // 其中中断时未执行的 tool_calls 已补占位结果，两者都可用于续跑。
 func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
+	turn := newTurnBudget()
 	for step := 0; step < a.maxSteps; step++ {
 		// 每次调用 LLM 前过 PreChat hook：返回非空则注入为 user 消息
 		//（如 todo nag reminder）。
@@ -205,7 +302,8 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			}
 			history = next
 		}
-		resp, err := a.chat(ctx, history)
+		specs := turn.specs(a.registry)
+		resp, err := a.chat(ctx, history, specs)
 		// 上下文超限：做一次 reactive 压缩后重试一次；仍失败就上抛——
 		// 压过一遍还超限，再压也不会更小（plan §4.6）。
 		if err != nil && errors.Is(err, ErrContextLength) && a.Compactor != nil && ctx.Err() == nil {
@@ -221,7 +319,7 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			if cerr != nil {
 				err = fmt.Errorf("%w (reactive compaction failed: %v)", err, cerr)
 			} else {
-				resp, err = a.chat(ctx, history)
+				resp, err = a.chat(ctx, history, specs)
 			}
 		}
 		if err != nil {
@@ -326,22 +424,31 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				interrupted = true
 				break
 			}
-			var result string
-			var isErr bool
 			if a.OnToolCall != nil {
 				a.OnToolCall(tc)
+			}
+			// 循环熔断先于 hook 与执行：重复调用/超预算/已禁用直接回填
+			// 可执行提示，不触发 PreToolUse/PostToolUse，也不执行工具。
+			if reject := turn.check(tc); reject != "" {
+				a.reportResult(ToolResult{Call: tc, Output: reject, IsError: true})
+				calls = append(calls, tc)
+				results = append(results, Message{Role: RoleTool, ToolCallID: tc.ID, Content: reject, IsError: true})
+				continue
 			}
 			if tc.Name == CompactToolName && a.Compactor != nil {
 				if compactCall == nil {
 					compactCall = &execCalls[i]
 					continue
 				}
-				result, isErr = "error: compact already requested in this batch", true
+				result := "error: compact already requested in this batch"
 				a.reportResult(ToolResult{Call: tc, Output: result, IsError: true})
 				calls = append(calls, tc)
 				results = append(results, Message{Role: RoleTool, ToolCallID: tc.ID, Content: result, IsError: true})
 				continue
 			}
+			var result string
+			var isErr, blocked bool
+			var dur time.Duration
 			// PreToolUse hook 返回非空原因即阻止本次调用，原因直接回填给模型；
 			// 被阻止的调用不触发 PostToolUse。
 			if reason := a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
@@ -349,20 +456,21 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				Index: i,
 				Batch: execCalls,
 			}); reason != "" {
-				result, isErr = reason, true
-				if a.OnToolResult != nil {
-					a.OnToolResult(ToolResult{Call: tc, Output: reason, IsError: true, Blocked: true})
-				}
+				result, isErr, blocked = reason, true, true
 			} else {
 				start := time.Now()
 				res := a.registry.Call(toolCtx, tc.Name, tc.Arguments)
+				dur = time.Since(start)
 				result, isErr = res.Output, res.IsError
 				a.Hooks.TriggerPostToolUse(toolCtx, PostToolUseInput{
 					Call: tc, Result: res.Output, IsError: res.IsError,
 				})
-				if a.OnToolResult != nil {
-					a.OnToolResult(ToolResult{Call: tc, Output: res.Output, IsError: res.IsError, Dur: time.Since(start)})
-				}
+			}
+			result, isErr = turn.observe(tc, result, isErr)
+			if a.OnToolResult != nil {
+				a.OnToolResult(ToolResult{
+					Call: tc, Output: result, IsError: isErr, Blocked: blocked, Dur: dur,
+				})
 			}
 			calls = append(calls, tc)
 			results = append(results, Message{
@@ -406,12 +514,12 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 // chat 发起一次 LLM 调用并写请求留痕：成功记水印与视图哈希，失败另附
 // 完整发送形态与错误原文，作为排查 API 错误的现场证据（plan §5.3）。
 // Decorate 只改写发送形态；history 与落库行保持原样。
-func (a *Agent) chat(ctx context.Context, history []Message) (Response, error) {
+func (a *Agent) chat(ctx context.Context, history []Message, specs []tools.Spec) (Response, error) {
 	view := history
 	if a.Decorate != nil {
 		view = a.Decorate(ctx, history)
 	}
-	resp, err := a.llm.Chat(ctx, view, a.registry.Specs(), a.OnPartial)
+	resp, err := a.llm.Chat(ctx, view, specs, a.OnPartial)
 	if a.Requests == nil {
 		return resp, err
 	}
