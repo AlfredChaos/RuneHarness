@@ -255,6 +255,70 @@ func TestAutoDreamRejectsDelete(t *testing.T) {
 	if len(hist) != 1 {
 		t.Fatalf("auto dream wrote a delete log: %+v", hist)
 	}
+	if strings.Contains(llm.lastSys, "|delete|") {
+		t.Fatalf("automatic extract prompt must not offer delete:\n%s", llm.lastSys)
+	}
+}
+
+// ── 退出收尾同样禁 delete（manual 跳过门但 allowDelete=false）──
+
+func TestDreamOnExitRejectsDelete(t *testing.T) {
+	sess := &fakeSess{
+		sessions: []session.Session{{
+			ID: "s1", Kind: session.KindMain,
+			TenantID: "bear", SubjectID: "app", UpdatedAt: time.Now(),
+		}},
+		rows: map[string][]agent.Message{
+			"s1": {{ID: 1, Role: agent.RoleUser, Content: "hi"}},
+		},
+	}
+	llm := &fakeLLM{replies: []string{
+		`[{"op":"delete","name":"keep-exit","reason":"旧了"}]`,
+	}}
+	m, err := New(sess, llm, Config{DBPath: ":memory:", Profile: Lookup("companion")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ctx := ctxSub("bear", "app", "cur")
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "upsert", Name: "keep-exit", Type: "bond", Descr: "保留", Body: "这是事实。",
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+
+	m.DreamOnExit(ctx)
+	if _, err := m.store.Get(ctx, "keep-exit"); err != nil {
+		t.Fatal("exit dream must reject delete")
+	}
+	if hist, _ := m.store.History(ctx, "keep-exit"); len(hist) != 1 {
+		t.Fatalf("exit dream wrote a delete log: %+v", hist)
+	}
+}
+
+// ── AlwaysInject 的 merge-into 同样受守卫：非常驻来源仍可合并 ──
+
+func TestValidateOpsAlwaysInjectMergeInto(t *testing.T) {
+	m, ctx := newTestMem(t) // coding 画像：user 常驻，project 不常驻
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "rule", Type: "user", Descr: "规则", Body: "回答要简洁。"},
+		{Kind: "upsert", Name: "doc-a", Type: "project", Descr: "A", Body: "项目 A 的事实。"},
+		{Kind: "upsert", Name: "doc-b", Type: "project", Descr: "B", Body: "项目 B 的事实。"},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	ops := m.validateOps(ctx, []Op{
+		{Kind: "merge-into", Name: "rule", Target: "doc-a", Reason: "冒充合并"},
+	}, false)
+	if len(ops) != 0 {
+		t.Fatalf("merge-into AlwaysInject source must be rejected: %+v", ops)
+	}
+	ops = m.validateOps(ctx, []Op{
+		{Kind: "merge-into", Name: "doc-a", Target: "doc-b", Reason: "重复"},
+	}, false)
+	if len(ops) != 1 || ops[0].Kind != "merge-into" || ops[0].Name != "doc-a" {
+		t.Fatalf("non-AlwaysInject merge-into should still pass: %+v", ops)
+	}
 }
 
 // ── tidy：带元数据、冲突两条都保留并标 CONFLICT、禁 delete ──
@@ -264,6 +328,7 @@ func TestTidyConflictKeepsBothAndMarks(t *testing.T) {
 	oldB := "结尾要用问句。"
 	ops := []Op{
 		{Kind: "delete", Name: "style-b", Reason: "冒充合并"},
+		{Kind: "merge-into", Name: "style-b", Target: "style-a", Reason: "冒充合并"},
 		{Kind: "upsert", Name: "style-a", Type: "expression", Descr: "回复风格 A",
 			Body: oldA + "\nCONFLICT: 与 style-b 冲突（2026-01-01）"},
 		{Kind: "upsert", Name: "style-b", Type: "expression", Descr: "回复风格 B",
@@ -293,6 +358,9 @@ func TestTidyConflictKeepsBothAndMarks(t *testing.T) {
 		if !strings.Contains(llm.lastSys, want) {
 			t.Fatalf("tidy system missing rule %q:", want)
 		}
+	}
+	if strings.Contains(llm.lastSys, "|delete|") {
+		t.Fatalf("tidy contract must not offer delete:\n%s", llm.lastSys)
 	}
 	for _, want := range []string{
 		`name="style-a"`, `type="expression"`, `always_inject=true`, `updated_at="`, oldA,
@@ -356,18 +424,22 @@ func TestPreflightSamplesTailCorrection(t *testing.T) {
 	}
 }
 
-// ── preflight worth:false 只推进到已采样范围，不把尾部整批跳过 ──
+// ── preflight worth:false 只推进到连续已采样前缀，未采样的中段事实不会被跳过 ──
 
 func TestPreflightFalseAdvancesOnlySampledRange(t *testing.T) {
-	rows := make([]agent.Message, 0, 9)
-	for i := 1; i <= 8; i++ {
-		rows = append(rows, agent.Message{
-			ID: int64(i), Role: agent.RoleUser,
-			Content: fmt.Sprintf("普通消息 %d", i),
-		})
+	rows := []agent.Message{
+		{ID: 1, Role: agent.RoleUser, Content: "在吗"},
+		{ID: 2, Role: agent.RoleUser, Content: "吃了吗"},
+		{ID: 3, Role: agent.RoleUser, Content: "哈哈哈"},
+		// 中段事实：无纠正关键词，首轮采样（前 3 + 后 3）不会选到它。
+		{ID: 4, Role: agent.RoleUser, Content: "我对花生过敏"},
+		{ID: 5, Role: agent.RoleUser, Content: "今天天气不错"},
+		{ID: 6, Role: agent.RoleUser, Content: "晚安"},
+		{ID: 7, Role: agent.RoleUser, Content: "好的"},
+		{ID: 8, Role: agent.RoleUser, Content: "嗯嗯"},
+		// 最后一条 user 之后的 assistant 行也不应被首轮跳过。
+		{ID: 9, Role: agent.RoleAssistant, Content: "收到"},
 	}
-	// 采样范围之外（最后一条 user 之后的 assistant 行）。
-	rows = append(rows, agent.Message{ID: 9, Role: agent.RoleAssistant, Content: "收到"})
 	sess := &fakeSess{
 		sessions: []session.Session{{
 			ID: "s1", Kind: session.KindMain,
@@ -376,7 +448,11 @@ func TestPreflightFalseAdvancesOnlySampledRange(t *testing.T) {
 		}},
 		rows: map[string][]agent.Message{"s1": rows},
 	}
-	llm := &fakeLLM{replies: []string{`{"worth":false,"why":"都是寒暄"}`}}
+	llm := &fakeLLM{replies: []string{
+		`{"worth":false,"why":"都是寒暄"}`,
+		`{"worth":true,"why":"后段有新的健康事实"}`,
+		`[{"op":"upsert","name":"peanut-allergy","type":"persona","description":"花生过敏","body":"用户对花生过敏。"}]`,
+	}}
 	m, err := New(sess, llm, Config{DBPath: ":memory:", Profile: Lookup("companion")})
 	if err != nil {
 		t.Fatal(err)
@@ -389,16 +465,26 @@ func TestPreflightFalseAdvancesOnlySampledRange(t *testing.T) {
 		t.Fatalf("expected preflight skip, got %+v err=%v", st, err)
 	}
 	cur, _ := m.store.Meta(ctx, cursorPrefix+"s1")
-	if cur != "8" {
-		t.Fatalf("cursor=%q, want 8 (only sampled range; row 9 must stay)", cur)
+	if cur != "3" {
+		t.Fatalf("cursor=%q, want 3 (contiguous sampled prefix only)", cur)
 	}
-	// 下一轮只剩未采样的 assistant 行：无 user 侧内容可判，标为已消化。
+	if strings.Contains(llm.userMsgs[0], "我对花生过敏") {
+		t.Fatal("fixture broken: unsampled middle fact should not be in first sample")
+	}
+	// 第二轮窗口从 id=4 开始：未采样的中段事实被采到并进入提取。
 	st, err = m.Dream(ctx, false)
-	if err != nil || st.Skipped != "no user-side content to judge" {
-		t.Fatalf("second preflight: %+v err=%v", st, err)
+	if err != nil || st.Skipped != "" || st.OpsApplied != 1 {
+		t.Fatalf("second dream should digest unsampled middle: %+v err=%v", st, err)
+	}
+	if len(llm.userMsgs) < 3 || !strings.Contains(llm.userMsgs[2], "我对花生过敏") {
+		t.Fatalf("middle fact did not reach extraction prompt:\n%v", llm.userMsgs)
+	}
+	r, err := m.store.Get(ctx, "peanut-allergy")
+	if err != nil || !strings.Contains(r.Body, "花生过敏") {
+		t.Fatalf("middle fact memory=%+v err=%v", r, err)
 	}
 	if cur, _ := m.store.Meta(ctx, cursorPrefix+"s1"); cur != "9" {
-		t.Fatalf("cursor=%q, want 9 after consuming non-user tail", cur)
+		t.Fatalf("cursor=%q, want 9 after digesting window", cur)
 	}
 	st, _ = m.Dream(ctx, false)
 	if st.Skipped != "no unprocessed rows" {

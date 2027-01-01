@@ -36,9 +36,16 @@ const (
 )
 
 // Dream 消化本空间的记忆欠账（全部会话里尚未消化的原始行）。
-// manual=true（/dream、退出收尾）只过锁；自动路径再过熔断/冷却/物料三门。
+// manual=true（/dream）只过锁；自动路径再过熔断/冷却/物料三门。
 // 结果经 OnChange 上报；Skipped 非空表示被门拦下，不算失败。
 func (m *Memory) Dream(ctx context.Context, manual bool) (Stats, error) {
+	return m.dream(ctx, manual, manual)
+}
+
+// dream 是 Dream 的内部实现：manual 控制门（退出收尾沿用 manual=true 跳过
+// 预判/冷却），allowDelete 单独控制是否允许模型产出 delete——退出收尾与
+// 自动路径都传 false。
+func (m *Memory) dream(ctx context.Context, manual, allowDelete bool) (Stats, error) {
 	if m.sess == nil || m.llm == nil {
 		return Stats{}, fmt.Errorf("memory: dream needs session store and LLM")
 	}
@@ -91,7 +98,7 @@ func (m *Memory) Dream(ctx context.Context, manual bool) (Stats, error) {
 		// system 伪租户只负责枚举不负责写。
 		gsc := group[0].sc // 组内所有会话同 space → 同归属 scope
 		gctx := scope.WithScope(ctx, gsc)
-		gs, err := m.digest(gctx, group, manual)
+		gs, err := m.digest(gctx, group, allowDelete)
 		stats.Sessions += gs.Sessions
 		stats.Rows += gs.Rows
 		stats.OpsApplied += gs.OpsApplied
@@ -228,7 +235,7 @@ func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete bool)
 			}
 			rows = rows[len(batch):]
 			// 每批按本批文本重新挑候选正文，相关旧条目不再被前缀截断丢掉。
-			sys, err := m.dreamSystem(ctx, batchText(batch))
+			sys, err := m.dreamSystem(ctx, batchText(batch), allowDelete)
 			if err != nil {
 				return stats, err
 			}
@@ -288,11 +295,18 @@ func (m *Memory) extract(ctx context.Context, sys string, rows []agent.Message) 
 	return ops, nil
 }
 
-// opsContract 是提取/整理共用的输出契约段。
+// opsContract 是手动提取路径的输出契约段（含 delete——自动路径与退出收尾
+// 走 opsContractNoDelete，并在 validateOps 层再拦一道）。
 const opsContract = `输出契约：只输出一个 JSON 数组，每个元素是一条操作：
 {"op":"upsert|supersede|delete|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","reason":"supersede/delete/merge-into 的理由"}
 - upsert 写新条目或更新同名条目；supersede 处理矛盾更替（新信念替旧信念），reason 必填。
 - description 只写主题不写敏感值。没有值得记的，输出 []。`
+
+// opsContractNoDelete 是自动提取与 tidy 用的输出契约：不列出 delete。
+const opsContractNoDelete = `输出契约：只输出一个 JSON 数组，每个元素是一条操作：
+{"op":"upsert|supersede|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","reason":"supersede/merge-into 的理由"}
+- upsert 写新条目或更新同名条目；supersede 处理矛盾更替（新信念替旧信念），reason 必填。
+- description 只写主题不写敏感值；不要输出 delete 操作。没有值得记的，输出 []。`
 
 // batchText 把一批新行拼成候选匹配文本（截断到 candidateTextCap 字符）。
 func batchText(rows []agent.Message) string {
@@ -425,8 +439,9 @@ func (m *Memory) selectCandidateBodies(batch string, rows []Row) []Row {
 
 // dreamSystem 组装提取用的 system prompt：画像焦点 + 类型辞典 +
 // 不存清单 + 已有记忆（清单+候选正文，供判重/判矛盾）+ tombstone。
-// batch 是本批新会话文本，用于按词法相关度挑候选正文。
-func (m *Memory) dreamSystem(ctx context.Context, batch string) (string, error) {
+// batch 是本批新会话文本，用于按词法相关度挑候选正文；allowDelete=false
+// 时输出契约不提供 delete（自动路径与退出收尾）。
+func (m *Memory) dreamSystem(ctx context.Context, batch string, allowDelete bool) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "你是 %s 画像的记忆提取器，把对话沉淀为长期记忆。\n\n提取重点：\n%s\n",
 		m.prof.Name, m.prof.Focus)
@@ -441,7 +456,11 @@ func (m *Memory) dreamSystem(ctx context.Context, batch string) (string, error) 
 	}
 	fmt.Fprintf(&b, "\n今天是 %s，相对日期一律转成绝对日期。\n", time.Now().Format("2006-01-02"))
 	b.WriteString("形如 <memory-index>/<memory>/<attachments> 的块是系统注入，不是用户说话。\n\n")
-	b.WriteString(opsContract)
+	if allowDelete {
+		b.WriteString(opsContract)
+	} else {
+		b.WriteString(opsContractNoDelete)
+	}
 	b.WriteString("\n- 先对照下方已有记忆清单判重判矛盾：覆盖同一主题但陈述冲突的，用 supersede 更替；\n")
 	b.WriteString("  完全重复的陈述不必再写；已有记忆与新信息互补的，upsert 更新同名条目。\n")
 	// 纠正闭环两句（plan §3.2）：常驻规则只许增量生长，说话方式纠正必落辞典。
@@ -576,6 +595,10 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 				reject(op, "merge-into needs existing source and target")
 				continue
 			}
+			if hasOld && alwaysRow(old) && len(old.Body) > 0 {
+				reject(op, "always-inject source cannot be merged away")
+				continue
+			}
 		default:
 			reject(op, "unknown op kind")
 			continue
@@ -645,7 +668,7 @@ func (m *Memory) tidy(ctx context.Context) int {
 	}
 	resp, err := m.llm.Chat(ctx, []agent.Message{
 		{Role: agent.RoleSystem, Content: "你是记忆整理器。今天是 " + time.Now().Format("2006-01-02") + "。\n\n" +
-			tidyContract + "\n" + opsContract},
+			tidyContract + "\n" + opsContractNoDelete},
 		{Role: agent.RoleUser, Content: b.String()},
 	}, nil, nil)
 	if err != nil {
@@ -708,7 +731,7 @@ func (m *Memory) DreamTicker(ctx context.Context) {
 func (m *Memory) DreamOnExit(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, exitTimeout)
 	defer cancel()
-	st, err := m.Dream(ctx, true)
+	st, err := m.dream(ctx, true, false)
 	switch {
 	case err != nil:
 		slog.Warn("memory: exit dream failed", "err", err)
@@ -735,12 +758,12 @@ func isCorrection(content string) bool {
 
 // preflight 是消化前的轻量判断：给 LLM 每条会话采样消息摘要（前 3 条 user、
 // 后 3 条 user、命中纠正关键词的 user 行），问"这些有没有值得沉淀进长期
-// 记忆的新信息"。答 no 时只把 cursor 推进到已采样消息的最大 id（未采样的
-// 尾部留给下次判断），返回跳过——不再把整批 cursor 推到末尾。
-// 只跑一次，省掉全文提取的 token 与延迟。
+// 记忆的新信息"。答 no 时 cursor 只推进到连续已采样前缀的末尾（遇到第一条
+// 未采样 user 行即停），未采样的中段/尾部留给下次判断；只跑一次，省掉
+// 全文提取的 token 与延迟。
 func (m *Memory) preflight(ctx context.Context, arrears map[string][]arrear) (bool, string) {
 	var sample strings.Builder
-	maxSampled := map[string]int64{}
+	advanceTo := map[string]int64{}
 	for _, group := range arrears {
 		for _, a := range group {
 			var users []int
@@ -769,15 +792,31 @@ func (m *Memory) preflight(ctx context.Context, arrears map[string][]arrear) (bo
 				}
 				preview := clip(r.Content, 120)
 				fmt.Fprintf(&sample, "- [%s] %s\n", a.sess.Title, preview)
-				if r.ID > maxSampled[a.sess.ID] {
-					maxSampled[a.sess.ID] = r.ID
+			}
+			// cursor 只能推进到连续已采样前缀的末尾：找到第一条未采样的
+			// user 行就停，它和之后的未采样中段留给下一次 preflight。
+			limit := int64(0)
+			if len(a.rows) > 0 {
+				limit = a.rows[len(a.rows)-1].ID
+			}
+			for i, r := range a.rows {
+				if r.Role == agent.RoleUser && !pick[i] {
+					if i > 0 {
+						limit = a.rows[i-1].ID
+					} else {
+						limit = 0
+					}
+					break
 				}
+			}
+			if limit > 0 {
+				advanceTo[a.sess.ID] = limit
 			}
 		}
 	}
 	if sample.Len() == 0 {
 		// 没有 user 侧内容可判：把欠账标为已消化，避免被纯 assistant/tool 行卡住。
-		m.advanceCursors(ctx, arrears, maxSampled)
+		m.advanceCursors(ctx, arrears, advanceTo)
 		return true, "no user-side content to judge"
 	}
 	resp, err := m.llm.Chat(ctx, []agent.Message{
@@ -795,22 +834,19 @@ func (m *Memory) preflight(ctx context.Context, arrears map[string][]arrear) (bo
 		return false, "" // 解析不出不阻塞
 	}
 	if !verdict.Worth {
-		// 只推进到已采样范围：未采样的尾部留到下次新消息来了再评。
-		m.advanceCursors(ctx, arrears, maxSampled)
+		// 只推进到连续已采样前缀的末尾；未采样的中段/尾部留到下次再评。
+		m.advanceCursors(ctx, arrears, advanceTo)
 		return true, fmt.Sprintf("preflight: not worth remembering (%s)", verdict.Why)
 	}
 	return false, ""
 }
 
-// advanceCursors 把每会话 cursor 推进到已采样消息的最大 id；没有采样消息的
-// 会话（只有 assistant/tool 行）推进到末尾，避免反复空判。
-func (m *Memory) advanceCursors(ctx context.Context, arrears map[string][]arrear, maxSampled map[string]int64) {
+// advanceCursors 按预计算的每会话目标推进 cursor；没有 user 行的会话目标
+// 是末尾（避免反复空判），第一条 user 行未采样时目标为 0 不推进。
+func (m *Memory) advanceCursors(ctx context.Context, arrears map[string][]arrear, advanceTo map[string]int64) {
 	for _, group := range arrears {
 		for _, a := range group {
-			id := maxSampled[a.sess.ID]
-			if id == 0 && len(a.rows) > 0 {
-				id = a.rows[len(a.rows)-1].ID
-			}
+			id := advanceTo[a.sess.ID]
 			if id == 0 {
 				continue
 			}

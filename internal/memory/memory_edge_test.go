@@ -708,7 +708,7 @@ func TestDreamSystemCorrectionClauses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	sys, err := m.dreamSystem(ctxSub("bear", "app", ""), "")
+	sys, err := m.dreamSystem(ctxSub("bear", "app", ""), "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
