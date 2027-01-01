@@ -300,7 +300,8 @@ func main() {
 				if err != nil || v == sysVer {
 					return sys
 				}
-				r, err := mem.Render(ctx)
+				// RenderForSystem：块真进 system 才记使用信号（Render 是只读预览）。
+				r, err := mem.RenderForSystem(ctx)
 				if err != nil {
 					slog.Warn("memory render failed", "err", err)
 					return sys

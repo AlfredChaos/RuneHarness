@@ -660,7 +660,7 @@ func (m *Model) runDream(arg string) tea.Cmd {
 		m.appendLine(m.rowNote("·", "busy — try /dream again when idle"))
 		return nil
 	}
-	opts := memory.DreamOpts{Manual: true}
+	opts := memory.DreamOpts{Manual: true, AllowDelete: true}
 	for _, f := range strings.Fields(arg) {
 		switch f {
 		case "--dry-run", "-n":

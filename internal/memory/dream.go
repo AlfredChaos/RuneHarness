@@ -35,18 +35,19 @@ const (
 	idleCooldownMin = 30 // 空闲路径把冷却从 IntervalMin 降到该分钟数
 )
 
-// DreamOpts 控制一次 dream：手动 / 干跑 / 强制复验。
+// DreamOpts 控制一次 dream：手动 / 干跑 / 强制复验 / 是否允许 delete。
 type DreamOpts struct {
-	Manual bool // /dream 手动路径：跳过自动门（退出收尾同样走 manual）
-	DryRun bool // 只产出 ops 预览，不落库、不动游标与元数据
-	Verify bool // 本次强制复验 pass（/dream --verify）
+	Manual      bool // /dream 手动路径：跳过自动门（退出收尾同样走 manual）
+	DryRun      bool // 只产出 ops 预览，不落库、不动游标与元数据
+	Verify      bool // 本次强制复验 pass（/dream --verify）
+	AllowDelete bool // 允许模型产出 delete：仅手动 /dream 置 true；自动、退出收尾、干跑一律 false
 }
 
 // Dream 消化本空间的记忆欠账（全部会话里尚未消化的原始行）。
-// manual=true（/dream）只过锁；自动路径再过熔断/冷却/物料三门。
+// manual=true（/dream）只过锁并允许 delete；自动路径再过熔断/冷却/物料三门。
 // 结果经 OnChange 上报；Skipped 非空表示被门拦下，不算失败。
 func (m *Memory) Dream(ctx context.Context, manual bool) (Stats, error) {
-	return m.DreamOpts(ctx, DreamOpts{Manual: manual})
+	return m.DreamOpts(ctx, DreamOpts{Manual: manual, AllowDelete: manual})
 }
 
 // DreamOpts 是 Dream 的带选项版本：/dream --dry-run 与 /dream --verify。
@@ -54,50 +55,66 @@ func (m *Memory) DreamOpts(ctx context.Context, opts DreamOpts) (Stats, error) {
 	return m.dream(ctx, opts)
 }
 
-// dream 是 Dream 的内部实现。手动路径与退出收尾的 allowDelete 都按
-// 非自动路径处理（manual 才允许 delete）；干跑不写库、不推游标、
-// 不动任何 memory_meta。
+// dream 是 Dream 的内部实现。AllowDelete 是独立开关（不随 Manual 自动开）：
+// 退出收尾走 manual 跳过门但不许 delete；干跑永不落库、不推游标、不动任何
+// memory_meta。opts.DryRun 在每条返回路径都回填到 Stats.DryRun。
 func (m *Memory) dream(ctx context.Context, opts DreamOpts) (Stats, error) {
 	if m.sess == nil || m.llm == nil {
-		return Stats{}, fmt.Errorf("memory: dream needs session store and LLM")
+		return Stats{DryRun: opts.DryRun}, fmt.Errorf("memory: dream needs session store and LLM")
 	}
 	sc, err := scope.FromContext(ctx)
 	if err != nil {
-		return Stats{}, err
+		return Stats{DryRun: opts.DryRun}, err
 	}
-	allowDelete := opts.Manual && !opts.DryRun
+	allowDelete := opts.AllowDelete && !opts.DryRun
 	if !opts.DryRun {
 		unlock, ok, err := m.store.Lock(ctx, lockTTL)
 		if err != nil {
-			return Stats{}, err
+			return Stats{DryRun: opts.DryRun}, err
 		}
 		if !ok {
-			return Stats{Skipped: "another dream is running"}, nil
+			return Stats{Skipped: "another dream is running", DryRun: opts.DryRun}, nil
 		}
 		defer unlock()
 	}
 
 	arrears, total, err := m.arrears(ctx, sc)
 	if err != nil {
-		return Stats{}, err
+		return Stats{DryRun: opts.DryRun}, err
 	}
+	// 真实记忆空间：SystemScope 下从会话行枚举（后台 ticker 用 system 伪
+	// 租户枚举，但使用信号/复验必须落到用户真实空间）。普通 scope 就是自己。
+	real := m.realScopes(ctx, sc)
 	if total == 0 {
 		var stats Stats
 		stats.DryRun = opts.DryRun
-		if opts.Verify || m.verifyDue(ctx) {
-			vs, verr := m.verifySpace(ctx, opts.Verify, opts.DryRun)
+		for _, rsc := range real {
+			gctx := scope.WithScope(ctx, rsc)
+			if !(opts.Verify || m.verifyDue(gctx)) {
+				continue
+			}
+			vs, verr := m.verifySpace(gctx, opts.Verify, opts.DryRun)
 			if verr != nil {
 				if opts.Verify {
 					return stats, verr
 				}
-				slog.Warn("memory: verify failed", "err", verr)
+				slog.Warn("memory: verify failed", "space", rsc.TenantID+"/"+spaceKey(rsc, m.prof), "err", verr)
+				continue
 			}
 			accumulateVerify(&stats, vs)
-			if vs.Sampled > 0 {
-				return stats, nil
+			if vs.Corrected > 0 && !opts.DryRun {
+				stats.OpsApplied += vs.Corrected
+				m.markDirty(rsc)
 			}
 		}
-		return Stats{Skipped: "no unprocessed rows"}, nil
+		if stats.Verify.Sampled > 0 {
+			if m.OnChange != nil && !opts.DryRun && stats.OpsApplied > 0 {
+				m.OnChange(stats)
+			}
+			return stats, nil
+		}
+		stats.Skipped = "no unprocessed rows"
+		return stats, nil
 	}
 	if !opts.Manual {
 		// 空闲路径：欠账会话全部静默满 idleDreamMin 时，冷却降到
@@ -106,18 +123,18 @@ func (m *Memory) dream(ctx context.Context, opts DreamOpts) (Stats, error) {
 		// 活跃度门不再需要：非空闲本身就意味着有会话在近期活跃。
 		idleFor := m.idleDuration(arrears)
 		idle := idleFor >= time.Duration(idleDreamMin)*time.Minute
-		if skip, why := m.autoGates(ctx, idle); skip {
-			return Stats{Skipped: why}, nil
+		if skip, why := m.autoGates(ctx, idle, real); skip {
+			return Stats{Skipped: why, DryRun: opts.DryRun}, nil
 		}
 		if !idle && total < m.prof.Dream.MinRows {
-			return Stats{Skipped: fmt.Sprintf("only %d unprocessed rows", total)}, nil
+			return Stats{Skipped: fmt.Sprintf("only %d unprocessed rows", total), DryRun: opts.DryRun}, nil
 		}
 		// 预判门：正式消化前让 LLM 先扫一遍摘要，判断这批有没有值得
 		// 沉淀的新信息；答 no 就推 cursor 标已消化、跳过完整提取。
 		// 干跑不能让预判推游标，跳过这道门。
 		if !opts.DryRun {
 			if skip, why := m.preflight(ctx, arrears); skip {
-				return Stats{Skipped: why}, nil
+				return Stats{Skipped: why, DryRun: opts.DryRun}, nil
 			}
 		}
 		if idle {
@@ -180,37 +197,73 @@ func (m *Memory) dream(ctx context.Context, opts DreamOpts) (Stats, error) {
 
 // accumulateVerify 把一次复验结果并进 Stats（多 space 分组时逐组累加）。
 func accumulateVerify(stats *Stats, vs VerifyStats) {
-	stats.Verify.Sampled += vs.Sampled
-	stats.Verify.Confirmed += vs.Confirmed
-	stats.Verify.Corrected += vs.Corrected
-	stats.Verify.Stale += vs.Stale
-	stats.Verify.Results = append(stats.Verify.Results, vs.Results...)
+	stats.Verify.absorb(vs)
 	stats.Preview = append(stats.Preview, vs.Preview...)
-	if stats.Verify.Skipped == "" {
-		stats.Verify.Skipped = vs.Skipped
-	}
 }
 
-// usageHot 报告本空间 24h 内是否有被 memory read 命中的条目：
-// 高价值易变信息在用 → 冷却减半，规则更快生效。
-func (m *Memory) usageHot(ctx context.Context) bool {
-	rows, err := m.store.BodiesOf(ctx, nil)
-	if err != nil {
-		return false
+// realScopes 返回本次 dream/verify 该作用的真实记忆空间：普通 scope 就是
+// 自己；SystemScope 从会话行枚举并按 tenant+space 去重（后台 ticker 用
+// system 伪租户枚举会话，使用信号/复验必须落到用户真实空间，不能查
+// "system" 伪空间）。m.sess 为空（纯存储单测）时 SystemScope 无真实空间。
+func (m *Memory) realScopes(ctx context.Context, sc scope.Scope) []scope.Scope {
+	if !sc.System {
+		return []scope.Scope{sc}
 	}
-	for _, r := range rows {
-		if r.ReadCount > 0 && !r.LastAccessed.IsZero() &&
-			time.Since(r.LastAccessed) < 24*time.Hour {
-			return true
+	if m.sess == nil {
+		return nil
+	}
+	list, err := m.sess.ListSessions(ctx, 0)
+	if err != nil {
+		slog.Warn("memory: list sessions for real spaces failed", "err", err)
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []scope.Scope
+	for _, sess := range list {
+		if sess.Kind != session.KindMain {
+			continue
+		}
+		ssc := scope.Scope{TenantID: sess.TenantID, Workspace: sess.Workspace, SubjectID: sess.SubjectID}
+		if ssc.TenantID == "" {
+			ssc.TenantID = sc.TenantID
+		}
+		if ssc.Workspace == "" {
+			ssc.Workspace = sc.Workspace
+		}
+		key := ssc.TenantID + "|" + spaceKey(ssc, m.prof)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ssc)
+	}
+	return out
+}
+
+// usageHot 报告这些真实空间中是否有 24h 内被 memory read 命中的条目：
+// 高价值易变信息在用 → 冷却减半，规则更快生效。逐个空间查，SystemScope
+// 下不会落到 system 伪空间。
+func (m *Memory) usageHot(ctx context.Context, scopes []scope.Scope) bool {
+	for _, rsc := range scopes {
+		rows, err := m.store.BodiesOf(scope.WithScope(ctx, rsc), nil)
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if r.ReadCount > 0 && !r.LastAccessed.IsZero() &&
+				time.Since(r.LastAccessed) < 24*time.Hour {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // autoGates 是自动 dream 的前两道门（锁已由调用方检查）：熔断与冷却。
-// idle 时冷却从 IntervalMin 降到 idleCooldownMin；使用信号热（24h 内有
-// memory read 命中）时冷却再减半。
-func (m *Memory) autoGates(ctx context.Context, idle bool) (bool, string) {
+// idle 时冷却从 IntervalMin 降到 idleCooldownMin；使用信号热（真实空间
+// 24h 内有 memory read 命中）时冷却再减半。熔断/上次 dream 时刻是进程级
+// 状态，仍记在调用方 ctx 的空间。
+func (m *Memory) autoGates(ctx context.Context, idle bool, scopes []scope.Scope) (bool, string) {
 	if s, _ := m.store.Meta(ctx, metaFailures); s != "" {
 		if n, _ := strconv.Atoi(s); n >= maxConsecFail {
 			return true, "breaker open after consecutive failures"
@@ -220,7 +273,7 @@ func (m *Memory) autoGates(ctx context.Context, idle bool) (bool, string) {
 	if idle {
 		cooldown = time.Duration(idleCooldownMin) * time.Minute
 	}
-	if m.usageHot(ctx) && cooldown > 2*time.Duration(idleCooldownMin)*time.Minute {
+	if m.usageHot(ctx, scopes) && cooldown > 2*time.Duration(idleCooldownMin)*time.Minute {
 		cooldown /= 2
 	}
 	if s, _ := m.store.Meta(ctx, metaLastDream); s != "" {
@@ -395,7 +448,14 @@ func (m *Memory) digestMerged(ctx context.Context, arrears []arrear, allowDelete
 	for i := range ops {
 		idx, ok := tags[strings.ToLower(strings.TrimSpace(ops[i].SourceTag))]
 		if !ok {
-			idx = len(arrears) - 1 // 模型没标来源：落到批次末会话，不丢 provenance
+			// 模型没给或给错 src：不猜来源（错 provenance 会被复验当事实），
+			// 记告警并去掉来源锚点——操作照常校验落库，只是不进复验候选。
+			slog.Warn("memory: merged op without valid src; provenance dropped",
+				"op", ops[i].Kind, "name", ops[i].Name, "src", ops[i].SourceTag)
+			ops[i].SourceSess = ""
+			ops[i].SourceMsgID = 0
+			ops[i].SourceTag = ""
+			continue
 		}
 		a := arrears[idx]
 		ops[i].SourceSess = a.sess.ID
@@ -922,7 +982,8 @@ func (m *Memory) DreamTicker(ctx context.Context) {
 }
 
 // DreamOnExit 是退出收尾：进程结束前把剩余欠账消化掉。限时执行，
-// 超时只损失本轮提取（水位不动，下次启动续消化）。
+// 超时只损失本轮提取（水位不动，下次启动续消化）。退出路径跳过自动门
+// 但明确禁 delete（AllowDelete=false，非常驻条目也不能删）。
 func (m *Memory) DreamOnExit(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, exitTimeout)
 	defer cancel()

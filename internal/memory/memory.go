@@ -165,8 +165,8 @@ type Rendered struct {
 	Version     int64    // memory_log 最大 id，即"记忆是否变了"的序号
 }
 
-// Render 返回本空间的记忆块与其版本号。runebot 每轮调用：Version 与缓存
-// 不同才重建 system——dream 写完规则，下一轮对话立即生效，位置固定在最前。
+// Render 返回本空间的记忆块与其版本号，不记使用信号——只读调用方（gate
+// rules、预览、测试）用它：渲染不等于真的把块注入了 system。
 func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 	r, err := m.renderInject(ctx)
 	if err != nil {
@@ -177,7 +177,18 @@ func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 		return Rendered{}, err
 	}
 	r.Version = v
-	m.recordInjected(ctx, r) // 每轮注入留使用信号（版本变化才重渲染）
+	return r, nil
+}
+
+// RenderForSystem 在把记忆块真正放进 system 时用（runebot 每轮重建）：在
+// Render 基础上记使用信号——last_accessed=now 与每轮 injected=[...] 总账。
+// gate 等只读渲染必须走 Render，不能算作注入。
+func (m *Memory) RenderForSystem(ctx context.Context) (Rendered, error) {
+	r, err := m.Render(ctx)
+	if err != nil {
+		return Rendered{}, err
+	}
+	m.recordInjected(ctx, r)
 	return r, nil
 }
 
