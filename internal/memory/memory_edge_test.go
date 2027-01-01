@@ -540,7 +540,7 @@ func TestOnChangeOnlyOnWrites(t *testing.T) {
 
 func TestToolRoundtrip(t *testing.T) {
 	m, ctx := newTestMem(t)
-	tool := m.Tool()
+	tool := m.WriteTool()
 	run := func(args string) (string, error) {
 		return tool.Run(ctx, json.RawMessage(args))
 	}
@@ -595,22 +595,25 @@ func TestToolRoundtrip(t *testing.T) {
 	}
 }
 
-// companion 关写工具：Tool() 返回 nil，不注册。
+// companion 关写工具：WriteTool() 返回 nil，只读工具仍可注册。
 func TestToolAbsentForCompanion(t *testing.T) {
 	m, err := New(nil, nil, Config{DBPath: ":memory:", Profile: Lookup("companion")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if m.Tool() != nil {
-		t.Fatal("companion profile must not expose the memory tool")
+	if m.WriteTool() != nil {
+		t.Fatal("companion profile must not expose the write memory tool")
+	}
+	if m.ReadTool() == nil {
+		t.Fatal("companion profile must still expose the read-only memory tool")
 	}
 }
 
 // 超长 body 拒收、超长 descr 截断——两条写路径共用配额。
 func TestContentCaps(t *testing.T) {
 	m, ctx := newTestMem(t)
-	tool := m.Tool()
+	tool := m.WriteTool()
 
 	// 工具路径：8KB+ body 被拒
 	big := strings.Repeat("x", maxBodyBytes+1)

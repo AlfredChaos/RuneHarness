@@ -3,8 +3,12 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"runeharness/internal/scope"
 	"runeharness/internal/tools"
@@ -13,34 +17,65 @@ import (
 // ToolName 是模型侧记忆工具名。
 const ToolName = "memory"
 
+// readResultRunes 是 memory read 单次结果的上限（字）；正文超长时用
+// offset 分页（偏移按字计，避免切坏 UTF-8）。
+const readResultRunes = 4096
+
+// readOps / writeOps 是两种工具面的 op 白名单：bot 只注册只读面，
+// save/forget/revert 不暴露给聊天模型。
+var (
+	readOps  = []string{"read", "list", "about", "history"}
+	writeOps = []string{"read", "list", "about", "history", "save", "forget", "revert"}
+)
+
 // memTool 是 memory 工具的 tools.Tool 适配：参数里永远没有路径/租户，
-// 读写目标全部从 ctx scope 与画像推导。
-type memTool struct{ m *Memory }
+// 读写目标全部从 ctx scope 与画像推导。ops 决定这个实例暴露哪些 op。
+type memTool struct {
+	m   *Memory
+	ops []string
+}
+
+func (t memTool) writable() bool {
+	return slices.Contains(t.ops, "save")
+}
 
 func (t memTool) Spec() tools.Spec {
+	desc := "Read long-term memory. Ops: read (fetch body by name, at most 4,096 chars per call; " +
+		"page with offset when longer), list (index), about (memories about an entity), " +
+		"history (change log for one memory). On a read miss, trust the index and do not guess. " +
+		"Never store secrets, tokens or credentials."
+	if t.writable() {
+		desc = "Read and write long-term memory. Ops: read (fetch body by name, at most 4,096 chars " +
+			"per call; page with offset when longer), list (index), about (memories about an entity), " +
+			"history (change log for one memory), save (store a memory), forget (delete a memory), " +
+			"revert (undo a change). On a read miss, trust the index and do not guess. " +
+			"Never store secrets, tokens or credentials."
+	}
+	props := map[string]any{
+		"op": map[string]any{
+			"type": "string",
+			"enum": slices.Clone(t.ops),
+		},
+		"name":   map[string]any{"type": "string", "description": "memory slug, e.g. user-prefers-brief"},
+		"entity": map[string]any{"type": "string", "description": "for op=about: entity to aggregate"},
+		"offset": map[string]any{"type": "integer", "description": "for op=read: character offset for paging; default 0"},
+	}
+	if t.writable() {
+		props["type"] = map[string]any{"type": "string", "description": "memory type per the profile dictionary"}
+		props["description"] = map[string]any{"type": "string", "description": "one-line index entry; no sensitive values"}
+		props["body"] = map[string]any{"type": "string", "description": "markdown body"}
+		props["entities"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+		props["related"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+		props["reason"] = map[string]any{"type": "string", "description": "why the change is made"}
+		props["log_id"] = map[string]any{"type": "integer", "description": "for op=revert: memory_log id to revert to; 0 = undo latest change"}
+	}
 	return tools.Spec{
-		Name: ToolName,
-		Description: "Read and write long-term memory. Memory persists across " +
-			"sessions; use list/read/about/history to inspect, save to store, " +
-			"forget to delete. Never store secrets, tokens or credentials.",
+		Name:        ToolName,
+		Description: desc,
 		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"op": map[string]any{
-					"type": "string",
-					"enum": []string{"save", "forget", "list", "read", "about", "history", "revert"},
-				},
-				"name":        map[string]any{"type": "string", "description": "memory slug, e.g. user-prefers-brief"},
-				"type":        map[string]any{"type": "string", "description": "memory type per the profile dictionary"},
-				"description": map[string]any{"type": "string", "description": "one-line index entry; no sensitive values"},
-				"body":        map[string]any{"type": "string", "description": "markdown body"},
-				"entities":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"related":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"reason":      map[string]any{"type": "string", "description": "why the change is made"},
-				"entity":      map[string]any{"type": "string", "description": "for op=about: entity to aggregate"},
-				"log_id":      map[string]any{"type": "integer", "description": "for op=revert: memory_log id to revert to; 0 = undo latest change"},
-			},
-			"required": []string{"op"},
+			"type":       "object",
+			"properties": props,
+			"required":   []string{"op"},
 		},
 	}
 }
@@ -55,6 +90,7 @@ type toolArgs struct {
 	Related  []string `json:"related"`
 	Reason   string   `json:"reason"`
 	Entity   string   `json:"entity"`
+	Offset   int      `json:"offset"`
 	LogID    int64    `json:"log_id"`
 }
 
@@ -63,24 +99,51 @@ func (t memTool) Run(ctx context.Context, rawArgs json.RawMessage) (string, erro
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
+	if !slices.Contains(t.ops, in.Op) {
+		logMemoryCall(ctx, in.Op, CleanName(in.Name), "", false)
+		return "", fmt.Errorf("unknown op %q (want %s)", in.Op, strings.Join(t.ops, "/"))
+	}
+	name := CleanName(in.Name)
+	if name == "" && in.Op == "about" {
+		name = CleanName(in.Entity)
+	}
+	var (
+		out  string
+		miss bool
+		err  error
+	)
 	switch in.Op {
 	case "save":
-		return t.save(ctx, in)
+		out, err = t.save(ctx, in)
 	case "forget":
-		return t.forget(ctx, in)
+		out, err = t.forget(ctx, in)
 	case "list":
-		return t.m.IndexText(ctx)
+		out, err = t.m.IndexText(ctx)
 	case "read":
-		return t.read(ctx, in)
+		out, miss, err = t.read(ctx, in)
 	case "about":
-		return t.about(ctx, in)
+		out, err = t.about(ctx, in)
 	case "history":
-		return t.history(ctx, in)
+		out, err = t.history(ctx, in)
 	case "revert":
-		return t.revert(ctx, in)
-	default:
-		return "", fmt.Errorf("unknown op %q (want save/forget/list/read/about/history)", in.Op)
+		out, err = t.revert(ctx, in)
 	}
+	logMemoryCall(ctx, in.Op, name, out, miss)
+	return out, err
+}
+
+// logMemoryCall 把每次 memory 调用记进总账（op、name、bytes、turn），
+// miss 也记一行（bytes=0，miss=true）。日志是 ~/.rune/rune.log 的审计来源。
+func logMemoryCall(ctx context.Context, op, name, out string, miss bool) {
+	bytes := len(out)
+	if miss {
+		bytes = 0
+	}
+	sc, _ := scope.FromContext(ctx)
+	slog.Info("memory: call",
+		"op", op, "name", name, "bytes", bytes,
+		"turn", scope.TurnIDFromContext(ctx),
+		"miss", miss, "session", sc.SessionID)
 }
 
 func (t memTool) save(ctx context.Context, in toolArgs) (string, error) {
@@ -135,12 +198,61 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, error) {
 	return "forgotten: " + name, nil
 }
 
-func (t memTool) read(ctx context.Context, in toolArgs) (string, error) {
-	r, err := t.m.store.Get(ctx, CleanName(in.Name))
-	if err != nil {
-		return "no such memory: " + CleanName(in.Name), nil
+// read 按名取正文；单次结果 ≤readResultRunes 字，超长用 offset 分页。
+func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
+	name := CleanName(in.Name)
+	if name == "" {
+		return "", false, fmt.Errorf("name is required")
 	}
-	return fmt.Sprintf("[%s] %s — %s\n\n%s", r.Type, r.Name, r.Descr, r.Body), nil
+	r, err := t.m.store.Get(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return "no such memory: " + name +
+			" (not in the index; trust the index and do not guess)", true, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	out, err := renderReadPage(r, in.Offset)
+	return out, false, err
+}
+
+// renderReadPage 渲染一页正文：整条结果（头部+正文+分页提示）不超过
+// readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。
+func renderReadPage(r Row, offset int) (string, error) {
+	if offset < 0 {
+		return "", fmt.Errorf("offset must be >= 0")
+	}
+	body := []rune(r.Body)
+	total := len(body)
+	head := fmt.Sprintf("[%s] %s — %s\n\n", r.Type, r.Name, r.Descr)
+	if offset >= total {
+		if total == 0 {
+			return strings.TrimRight(head, "\n"), nil
+		}
+		return head + fmt.Sprintf("(end of body; total %d chars)", total), nil
+	}
+	capBody := readResultRunes - utf8.RuneCountInString(head)
+	if capBody <= 0 {
+		return "", fmt.Errorf("memory entry header exceeds %d chars", readResultRunes)
+	}
+	end := min(offset+capBody, total)
+	for end < total {
+		footer := fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total)
+		maxBody := capBody - utf8.RuneCountInString(footer)
+		if maxBody <= 0 {
+			return "", fmt.Errorf("memory entry header leaves no room for body")
+		}
+		next := min(offset+maxBody, total)
+		if next == end {
+			break
+		}
+		end = next
+	}
+	out := head + string(body[offset:end])
+	if end < total {
+		out += fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total)
+	}
+	return out, nil
 }
 
 func (t memTool) about(ctx context.Context, in toolArgs) (string, error) {

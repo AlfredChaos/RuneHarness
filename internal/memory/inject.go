@@ -279,10 +279,29 @@ func renderIndex(heads []Header, maxBytes int) (string, []string) {
 	return b.String(), truncated
 }
 
-// indexLine 渲染一行 L2 索引：类型 + 名字 + 一行 hook（descr）。
-// #12 要追加大小 / 更新日期 / stale 标记与 read 指引——扩展点收在这一处。
+// indexLine 渲染一行 L2 索引：类型 + 名字 + 一句 hook（descr）+ 大小 +
+// 更新日期 + read 指引（模型不必猜正文怎么取）。
 func indexLine(h Header) string {
-	return fmt.Sprintf("- [%s] %s — %s\n", h.Type, h.Name, h.Descr)
+	return fmt.Sprintf("- [%s] %s — %s · %s · %s → memory read name=%s\n",
+		h.Type, h.Name, h.Descr, formatBytes(h.SizeBytes),
+		h.UpdatedAt.Format("01-02"), h.Name)
+}
+
+// formatBytes 按千分位格式化字节数，例如 3041 → "3,041 B"。
+func formatBytes(n int) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s + " B"
+	}
+	var b strings.Builder
+	for i := range len(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(s[i])
+	}
+	b.WriteString(" B")
+	return b.String()
 }
 
 // sortByTier 按画像 Order 的 tier 升序、同 tier 内 updated_at 倒序排列

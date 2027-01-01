@@ -253,7 +253,7 @@ type TurnRunner func(ctx context.Context, history []agent.Message) ([]agent.Mess
 //
 // emit 由 slot 持有：harness 内任何回调（OnPartial / OnToolCall /
 // permission ask …）都通过它把事件写进账本；turnID 由 slot 在
-// turn_start 时注入 ctx（见 WithTurnID），harness 不应自己生成。
+// turn_start 时注入 ctx（见 scope.WithTurnID），harness 不应自己生成。
 //
 // ask 是 permission 层的回话通道：harness 的 PreToolUse 判为 Ask 时
 // 调它，得到 <-chan bool；runner 侧把应答路由回该 channel。ask 回调
