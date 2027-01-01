@@ -22,6 +22,24 @@ const (
 	defaultProfileMaxBytes = 2048
 )
 
+// staleAfter 是 staleness 标记阈值（提案 v2 §2.2）：超过 30 天未更新的条目
+// 在索引行标 `stale`（只标记，不参与评分/排序）。
+const staleAfter = 30 * 24 * time.Hour
+
+// 检索升级阈值（提案 v2 §2.2 / §2.6 P2）：按名寻址（L2 索引 + memory read）
+// 在小规模够用；条目 >200 或渲染索引 >8KB 才引入 FTS5/BM25（+ 可选向量）。
+// 到阈值前不建 FTS 虚表、不暴露 search op。dreaming 生成 type=wiki 记忆条目
+// 的触发条件同为条目 >200 或回归门多跳失败（P2 仅记录阈值，未实现）。
+const (
+	SearchUpgradeEntries    = 200
+	SearchUpgradeIndexBytes = 8192
+)
+
+// SearchDue 报告当前规模是否越过检索升级阈值：条目 >200 或索引 >8KB。
+func SearchDue(entries, indexBytes int) bool {
+	return entries > SearchUpgradeEntries || indexBytes > SearchUpgradeIndexBytes
+}
+
 // bodyBlock 是一条要常驻进 system 的记忆正文（L0 或 L1）。
 type bodyBlock struct {
 	name string
@@ -232,6 +250,11 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 	for _, name := range truncated {
 		addDropped(name)
 	}
+	if SearchDue(len(heads), len(indexBlock)) {
+		slog.Warn("memory: retrieval upgrade threshold reached",
+			"entries", len(heads), "index_bytes", len(indexBlock),
+			"entries_threshold", SearchUpgradeEntries, "index_bytes_threshold", SearchUpgradeIndexBytes)
+	}
 
 	// 前缀稳定：L0 → L1 → L2 索引（索引最易变，放最后）。
 	var b strings.Builder
@@ -265,7 +288,8 @@ func renderIndex(heads []Header, maxBytes int) (string, []string) {
 	if len(heads) == 0 {
 		return "", nil
 	}
-	head := fmt.Sprintf("<memory-index updated=%q>\n", time.Now().Format(time.RFC3339))
+	now := time.Now()
+	head := fmt.Sprintf("<memory-index updated=%q>\n", now.Format(time.RFC3339))
 	const tail = "</memory-index>"
 	const truncLine = "- …[index truncated, use memory list/read for full view]\n"
 	var b strings.Builder
@@ -274,7 +298,7 @@ func renderIndex(heads []Header, maxBytes int) (string, []string) {
 	var truncated []string
 	cut := false
 	for _, h := range heads {
-		line := indexLine(h)
+		line := indexLine(h, now)
 		if b.Len()+len(line) > limit {
 			truncated = append(truncated, h.Name)
 			cut = true
@@ -290,11 +314,25 @@ func renderIndex(heads []Header, maxBytes int) (string, []string) {
 }
 
 // indexLine 渲染一行 L2 索引：类型 + 名字 + 一句 hook（descr）+ 大小 +
-// 更新日期 + read 指引（模型不必猜正文怎么取）。
-func indexLine(h Header) string {
-	return fmt.Sprintf("- [%s] %s — %s · %s · %s → memory read name=%s\n",
-		h.Type, h.Name, h.Descr, formatBytes(h.SizeBytes),
-		h.UpdatedAt.Format("01-02"), h.Name)
+// 更新日期 + stale 标记（超过 30 天未更新）+ 相关链接 + read 指引
+// （模型不必猜正文怎么取）。
+func indexLine(h Header, now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- [%s] %s — %s · %s · %s",
+		h.Type, h.Name, h.Descr, formatBytes(h.SizeBytes), h.UpdatedAt.Format("01-02"))
+	if isStale(h.UpdatedAt, now) {
+		b.WriteString(" · stale")
+	}
+	if len(h.Related) > 0 {
+		b.WriteString(" · 相关：" + strings.Join(h.Related, ", "))
+	}
+	fmt.Fprintf(&b, " → memory read name=%s\n", h.Name)
+	return b.String()
+}
+
+// isStale 报告 updated_at 是否早于 now 超过 staleAfter（30 天）。
+func isStale(updated, now time.Time) bool {
+	return now.Sub(updated) > staleAfter
 }
 
 // formatBytes 按千分位格式化字节数，例如 3041 → "3,041 B"。

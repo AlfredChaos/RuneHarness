@@ -58,6 +58,7 @@ type Header struct {
 	LastAccessed time.Time
 	ReadCount    int
 	LastVerified time.Time
+	Related      []string // 关联记忆名（轻链：索引行与 read 末尾渲染为「相关：…」）
 }
 
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"runeharness/internal/agent"
 	"runeharness/internal/scope"
@@ -230,6 +231,7 @@ func (m *Memory) guideChat(write bool) string {
 	b.WriteString("\n索引每行只有一句 hook（类型、名字、描述、大小、更新日期与 read 指引），不含正文。" +
 		"需要正文时调用 memory：op=read, name=<索引里的名字>（每次最多返回 4,096 字，超长用 offset 分页）；" +
 		"op=list 重看索引、op=about 按实体聚合、op=history 看一条记忆的变更史。")
+	b.WriteString("\n索引行与 read 结果末尾的「相关：…」是关联记忆名，需要上下文时可顺链再 memory read（1–2 跳）。")
 	b.WriteString("\n索引里没有的名字就是读不到：读不到以索引为准，不要猜正文，也不要直接读 memory.db 文件。")
 	if write {
 		b.WriteString("\n写入用 memory：op=propose 提交记忆建议（name/type/description/body/reason）由服务端当场裁决；" +
@@ -258,8 +260,9 @@ func (m *Memory) IndexText(ctx context.Context) (string, error) {
 		return "no memories yet — they accumulate via /dream", nil
 	}
 	var b strings.Builder
+	now := time.Now()
 	for _, h := range heads {
-		b.WriteString(indexLine(h))
+		b.WriteString(indexLine(h, now))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }

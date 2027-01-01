@@ -201,7 +201,8 @@ func TestMemoryCallLedger(t *testing.T) {
 
 func TestIndexLineCarriesSizeDateAndReadHint(t *testing.T) {
 	m, ctx := newCompanionMem(t, "")
-	updated := time.Date(2026, 12, 29, 0, 0, 0, 0, time.Local).Unix()
+	// 相对当下取时间，避免 staleness（>30 天）随时间推移把本用例变成时炸弹。
+	updated := time.Now().Add(-3 * 24 * time.Hour).Unix()
 	var entries []seedEntry
 	// 10 条新的 bond 先占满 L1，把 reply-style 挤到 L2 索引。
 	for i := range 10 {
@@ -220,7 +221,8 @@ func TestIndexLineCarriesSizeDateAndReadHint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantLine := "- [expression] reply-style — 回复偏好 · 3,041 B · 12-29 → memory read name=reply-style"
+	wantLine := "- [expression] reply-style — 回复偏好 · 3,041 B · " +
+		time.Unix(updated, 0).Format("01-02") + " → memory read name=reply-style"
 	if !strings.Contains(r.Text, wantLine) {
 		t.Fatalf("index line missing size/date/read hint, want %q:\n%s", wantLine, r.Text)
 	}

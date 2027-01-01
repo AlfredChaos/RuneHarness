@@ -203,7 +203,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), updated_at,
+		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), related, updated_at,
 		        last_accessed, read_count, last_verified FROM memories
 		 WHERE tenant_id=? AND space=? AND invalid_at=0 ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
@@ -213,11 +213,13 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	var out []Header
 	for rows.Next() {
 		var h Header
+		var rels string
 		var at, la, lv int64
-		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &at,
+		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &rels, &at,
 			&la, &h.ReadCount, &lv); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal([]byte(rels), &h.Related)
 		h.UpdatedAt = time.Unix(at, 0)
 		h.LastAccessed, h.LastVerified = unixTime(la), unixTime(lv)
 		out = append(out, h)
