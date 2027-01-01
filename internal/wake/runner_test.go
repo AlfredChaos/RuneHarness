@@ -389,18 +389,22 @@ func TestProactiveTurnToolWhitelistOnlyReadOnly(t *testing.T) {
 	rf := newRunnerFixture(t)
 	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
 	rf.gateLLM.push(gateGoReply(), nil)
+	// 每轮工具预算 4 次（issue #14）：第一批 3 个调用，第二批 2 个（第 5 个
+	// 先被预算拒绝，第 4 个 cron_create 被主动轮白名单拒绝）。
 	rf.harnessLLM.push(replyTools(
 		agent.ToolCall{ID: "c1", Name: "memory", Arguments: json.RawMessage(`{"op":"read","name":"bond-alice"}`)},
 		agent.ToolCall{ID: "c2", Name: "memory", Arguments: json.RawMessage(`{"op":"save","name":"x","body":"y"}`)},
-		agent.ToolCall{ID: "c3", Name: "cron_create", Arguments: json.RawMessage(`{"cron":"* * * * *","prompt":"x"}`)},
-		agent.ToolCall{ID: "c4", Name: "run_command", Arguments: json.RawMessage(`{"command":"rm -rf /"}`)},
-		agent.ToolCall{ID: "c5", Name: "get_current_time", Arguments: json.RawMessage(`{}`)},
+		agent.ToolCall{ID: "c3", Name: "get_current_time", Arguments: json.RawMessage(`{}`)},
+	), nil)
+	rf.harnessLLM.push(replyTools(
+		agent.ToolCall{ID: "c4", Name: "cron_create", Arguments: json.RawMessage(`{"cron":"* * * * *","prompt":"x"}`)},
+		agent.ToolCall{ID: "c5", Name: "run_command", Arguments: json.RawMessage(`{"command":"rm -rf /"}`)},
 	), nil)
 	rf.harnessLLM.push(replyText("想问下你复查结果怎么样？", &agent.Usage{Prompt: 900, Completion: 20}), nil)
 	rf.handle(id)
 
-	if n := rf.harnessLLM.callCount(); n != 2 {
-		t.Fatalf("expected 2 steps (tools then answer), calls=%d", n)
+	if n := rf.harnessLLM.callCount(); n != 3 {
+		t.Fatalf("expected 3 llm steps (tools, tools, answer), calls=%d", n)
 	}
 	// 模型在主动轮只看到白名单工具的 schema
 	specs := rf.harnessLLM.specsAt(0)
