@@ -90,6 +90,7 @@ const (
 	StageFilter    = "filter"
 	StageGate      = "gate"
 	StageTurn      = "full_turn"
+	StageRollback  = "rollback"
 	StageCron      = "cron"
 )
 
@@ -591,24 +592,33 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 // 当前是真实用户轮（kind='msg'），并把来源消息 id 从服务端取走。
 //
 // 判定看"本轮发起行"而不是"最新 user 行"：PreChat 注入（todo nag、压缩
-// 提醒）会在真实用户消息之后落成 role=user, kind='inject' 行，看最新 user
-// 行会把真实用户轮误拒。轮次边界是 turn_end 控制行（runner slot 每轮收尾
-// 写入）：最后一条 turn_end 之后最早出现的 user 行就是本轮发起消息——它是
-// 'msg' 才是真实用户轮，是 'inject' 则是 cron/主动轮/后台任务触发的轮次。
+// 提醒）会在真实用户消息之后、甚至在某一轮工具调用之后落成 role=user,
+// kind='inject' 行，看最新 user 行会把真实用户轮误拒。轮次边界有两种：
+//   - turn_end 控制行（runner slot 每轮收尾写入）；
+//   - 最终 assistant 行（role='assistant' 且无 tool_calls）——工具的中间步
+//     assistant 行带 tool_calls，不是边界。
+//
+// 取最近边界的 id（两者取最大），其后最早出现的 user 行（msg/inject）就是
+// 本轮发起消息：它是 'msg' 才是真实用户轮，是 'inject' 则是 cron/主动轮/
+// 后台任务触发的轮次。只看 turn_end 在缺 turn_end 的会话（历史数据、崩溃
+// 残留）里会把扫描起点退到会话开头，误选旧轮发起人；加上最终 assistant
+// 边界后，即使没有任何 turn_end 也能准确落到当前轮。
 func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, string, error) {
 	if sessionID == "" {
 		return 0, "", errors.New("wake: no session in context")
 	}
-	var lastEnd int64
+	var boundary int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM messages
-		WHERE session_id = ? AND kind = 'turn_end'`, sessionID).Scan(&lastEnd); err != nil {
+		WHERE session_id = ?
+		  AND (kind = 'turn_end' OR (role = 'assistant' AND tool_calls = ''))`,
+		sessionID).Scan(&boundary); err != nil {
 		return 0, "", err
 	}
 	var id int64
 	var kind string
 	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
 		WHERE session_id = ? AND id > ? AND role = 'user' AND kind IN ('msg', 'inject')
-		ORDER BY id ASC LIMIT 1`, sessionID, lastEnd).Scan(&id, &kind)
+		ORDER BY id ASC LIMIT 1`, sessionID, boundary).Scan(&id, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", errors.New("wake: no user message in current turn")
 	}

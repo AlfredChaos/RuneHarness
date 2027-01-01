@@ -31,6 +31,49 @@ func RecordCronDelivery(ctx context.Context, s *Store, tenantID, chatID, taskID,
 	})
 }
 
+// RecordCronFailure 处理模型自建（origin=self）cron 的投递失败/空输出
+// （CronRunner 的 OnDeliveryFailed 回调）：推进连续未回复退避计数。失败时
+// CronRunner 会补一条可见失败说明，这仍是一次主动触达——不推进退避会让
+// 失败轮反复重试、绕过退避暂停。用户明确要求的提醒（origin 非 self）不
+// 占主动额度，也不推进退避。返回新的退避值。
+func RecordCronFailure(ctx context.Context, s *Store, tenantID, chatID, sessionID, taskID, origin string, now time.Time) (int, error) {
+	if origin != cron.OriginSelf {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	st, err := s.Settings(ctx, tenantID, chatID)
+	if err != nil {
+		return 0, err
+	}
+	// 用户在上一条主动消息之后说过话 = 已回复：先归零再计本次未回复。
+	_, lastSent, err := s.SentSince(ctx, tenantID, chatID, time.UnixMilli(0))
+	if err != nil {
+		return 0, err
+	}
+	lastUser, err := s.LastRealUserMessage(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	// 只有确实存在上一条主动消息、且用户在其后说过话，才算已回复需归零；
+	// 没有 sent 记录时不能把连续失败攒起来的退避清零（否则退避永远到不了
+	// 暂停阈值）。
+	replied := !lastSent.IsZero() && !lastUser.IsZero() && lastUser.After(lastSent)
+	if replied && st.Backoff != 0 {
+		if err := s.ResetBackoff(ctx, tenantID, chatID); err != nil {
+			return 0, err
+		}
+	}
+	b, err := s.AdjustBackoff(ctx, tenantID, chatID, 1)
+	if err != nil {
+		return 0, err
+	}
+	slog.Info("wake: self cron delivery failed, backoff advanced",
+		"task", taskID, "chat", chatID, "backoff", b, "at", now.UTC().Format(time.RFC3339))
+	return b, nil
+}
+
 // MemorySource 是 gate 需要的记忆只读面（*memory.Memory 满足）。
 type MemorySource interface {
 	Render(ctx context.Context) (memory.Rendered, error)
@@ -232,7 +275,7 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 		r.drop(ctx, it, now, ReasonChatBusy)
 		return nil
 	}
-	if err := r.waitTurn(ctx, key, sid, beforeView, wait); err != nil {
+	if err := r.waitTurn(ctx, key, sid, beforeView, beforeRaw, wait); err != nil {
 		// 超时/取消：撤销仍在跑的主动轮（只撤主动轮，不误伤用户轮），等它
 		// 落定（有界）后再按实际产出记账——超时前已经写出可见消息的情况
 		// 必须计 sent 配额与退避，不能记成 silent。
@@ -248,6 +291,17 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 		sent, tokens = replySince(r.load(ctx, key, sid), beforeView)
 	}
 	outcome = OutcomeSilent
+	if !sent {
+		// 失败/空输出/取消：slot 已回滚本轮写入的会话历史（隐藏 inject 行 +
+		// 残留 assistant/tool 行，重启 LoadHistory 也不会再加载）；这里补一条
+		// wake_log rollback 事件与服务端日志，成功轮不写。
+		r.log(ctx, LogEntry{
+			At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
+			Stage: StageRollback, Outcome: OutcomeSilent,
+		})
+		slog.Info("wake: proactive turn produced no visible output, history rolled back",
+			"intent", it.ID, "chat", it.ChatID)
+	}
 	backoff := r.backoffOf(ctx, it)
 	if sent {
 		outcome = OutcomeSent
@@ -615,8 +669,24 @@ func nextQuietStart(now time.Time, start, end string, loc *time.Location) time.T
 	return cand
 }
 
-// waitTurn 等这一轮跑完（槽位从忙转闲且历史增长/已有输出），超时返回错误。
-func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, before int, wait time.Duration) error {
+// turnEndedSince 报告 beforeRaw 之后是否已写入本轮的 turn_end 控制行。主动
+// 轮失败/空输出会回滚自己写入的消息（隐藏 inject 行被删掉），槽位视图长度
+// 不再增长；turn_end 在回滚之后写出、行 id 单调递增，是"本轮已收尾"的可靠
+// 信号（不依赖原始消息行残留）。
+func (r *Runner) turnEndedSince(ctx context.Context, key runner.ChatKey, sid string, beforeRaw int64) bool {
+	if r.raw == nil || sid == "" {
+		return false
+	}
+	for _, m := range r.rawHistory(ctx, key, sid) {
+		if m.ID > beforeRaw && m.Kind == agent.KindTurnEnd {
+			return true
+		}
+	}
+	return false
+}
+
+// waitTurn 等这一轮跑完（槽位从忙转闲且本轮已收尾/已有输出），超时返回错误。
+func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, before int, beforeRaw int64, wait time.Duration) error {
 	deadline := time.Now().Add(wait)
 	seenBusy := false
 	for {
@@ -624,7 +694,8 @@ func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, b
 		if active {
 			seenBusy = true
 		}
-		if !active && (seenBusy || len(r.load(ctx, key, sid)) > before) {
+		if !active && (seenBusy || r.turnEndedSince(ctx, key, sid, beforeRaw) ||
+			len(r.load(ctx, key, sid)) > before) {
 			return nil
 		}
 		if time.Now().After(deadline) {

@@ -374,3 +374,280 @@ func TestProactiveTurnPreambleTextDroppedWhenEmptyOrFailed(t *testing.T) {
 		t.Fatalf("only the final message should be visible, got %v", texts)
 	}
 }
+
+// ---- issue #36 回归 ----
+
+// streamStep 是一次 Chat 的流式脚本：先回调若干累积快照，再返回响应/错误。
+type streamStep struct {
+	partials []Partial
+	resp     Response
+	err      error
+}
+
+// streamLLM 在 Chat 内按步骤调用 onPartial（模拟真实适配器的流式回调），
+// 并记录每次收到的回调是否非 nil。
+type streamLLM struct {
+	steps        []streamStep
+	histories    [][]Message
+	gotCallbacks []bool
+	calls        int
+}
+
+func (s *streamLLM) Chat(_ context.Context, history []Message, _ []tools.Spec, onPartial func(Partial)) (Response, error) {
+	s.histories = append(s.histories, append([]Message(nil), history...))
+	s.gotCallbacks = append(s.gotCallbacks, onPartial != nil)
+	step := s.steps[s.calls]
+	s.calls++
+	if onPartial != nil {
+		for _, p := range step.partials {
+			onPartial(p)
+		}
+	}
+	return step.resp, step.err
+}
+
+// 主动轮成功前不广播任何文本/thinking delta：中间步 preamble 与思考都不
+// 泄漏；只有在最终确认落库后才交付一条只含正文的快照，且 thinking 不落库。
+func TestProactiveTurnSuppressesPartialUntilFinalSuccess(t *testing.T) {
+	ran := 0
+	reg := tools.NewRegistry(stubTool{
+		spec: tools.Spec{Name: "get_current_time"}, ran: &ran, out: "2027-03-01 15:00",
+	})
+	llm := &streamLLM{steps: []streamStep{
+		{
+			partials: []Partial{{Thinking: "先看看记忆", Content: "让我先看看。"}},
+			resp:     toolCallResp(ToolCall{ID: "1", Name: "get_current_time", Arguments: json.RawMessage(`{}`)}),
+		},
+		{
+			partials: []Partial{{Thinking: "想好了", Content: "复查结果怎么样？"}},
+			resp: Response{
+				Message:      Message{Role: RoleAssistant, Content: "复查结果怎么样？", Thinking: "想好了"},
+				FinishReason: FinishReasonStop,
+			},
+		},
+	}}
+	var got []Partial
+	rec := &spyRecorder{}
+	a := New(llm, reg, 6)
+	a.Rec = rec
+	a.OnPartial = func(p Partial) { got = append(got, p) }
+
+	out, err := a.Run(WithProactiveTurn(context.Background()),
+		[]Message{{Role: RoleUser, Kind: KindInject, Content: "<proactive_wake>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// LLM 两次调用都拿不到流式回调：成功前绝不能有任何 delta。
+	for i, nonNil := range llm.gotCallbacks {
+		if nonNil {
+			t.Fatalf("proactive chat call %d got OnPartial callback; must be nil until final success", i)
+		}
+	}
+	// 成功后只交付一条：正文、无 thinking。
+	if len(got) != 1 || got[0].Content != "复查结果怎么样？" || got[0].Thinking != "" {
+		t.Fatalf("proactive deltas = %+v, want single final content without thinking", got)
+	}
+	// 落库：thinking 不持久化，中间步 preamble 不落文本。
+	for _, m := range rec.msgs {
+		if m.Role == RoleAssistant && m.Thinking != "" {
+			t.Fatalf("proactive assistant thinking must not be persisted: %+v", m)
+		}
+		if m.Role == RoleAssistant && strings.Contains(m.Content, "让我先看看") {
+			t.Fatalf("proactive preamble leaked into records: %+v", m)
+		}
+	}
+	if out[len(out)-1].Role != RoleAssistant || out[len(out)-1].Content != "复查结果怎么样？" {
+		t.Fatalf("final assistant message missing: %+v", out)
+	}
+
+	// 普通用户轮不变：实时流式回调照旧（含 thinking），thinking 照常落库。
+	nllm := &streamLLM{steps: []streamStep{{
+		partials: []Partial{{Thinking: "想", Content: "你"}, {Thinking: "想", Content: "你好"}},
+		resp: Response{
+			Message:      Message{Role: RoleAssistant, Content: "你好", Thinking: "想"},
+			FinishReason: FinishReasonStop,
+		},
+	}}}
+	var ngot []Partial
+	nrec := &spyRecorder{}
+	a2 := New(nllm, tools.NewRegistry(), 4)
+	a2.Rec = nrec
+	a2.OnPartial = func(p Partial) { ngot = append(ngot, p) }
+	if _, err := a2.Run(context.Background(), []Message{{Role: RoleUser, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(nllm.gotCallbacks) != 1 || !nllm.gotCallbacks[0] {
+		t.Fatalf("normal turn must keep streaming callback, got %v", nllm.gotCallbacks)
+	}
+	if len(ngot) != 2 || ngot[0].Content != "你" || ngot[1].Thinking != "想" {
+		t.Fatalf("normal stream deltas changed: %+v", ngot)
+	}
+	if len(nrec.msgs) == 0 || nrec.msgs[len(nrec.msgs)-1].Thinking != "想" {
+		t.Fatalf("normal turn must persist thinking as before: %+v", nrec.msgs)
+	}
+}
+
+// 主动轮失败/空输出/取消/畸形响应：无可见文本、无可见 thinking、不落任何
+// assistant 行。
+func TestProactiveTurnNoVisibleOutputOnFailurePaths(t *testing.T) {
+	cases := []struct {
+		name    string
+		step    streamStep
+		wantErr bool
+	}{
+		{
+			name: "empty_output",
+			step: streamStep{
+				partials: []Partial{{Thinking: "想", Content: "半句话"}},
+				resp:     stopResp("   "),
+			},
+		},
+		{
+			name:    "mid_stream_error",
+			step:    streamStep{partials: []Partial{{Thinking: "想", Content: "半句"}}, err: &ProviderError{Err: errors.New("stream broken")}},
+			wantErr: true,
+		},
+		{
+			name: "malformed_tool_calls",
+			step: streamStep{
+				partials: []Partial{{Thinking: "想", Content: "半句"}},
+				resp: Response{
+					Message:      Message{Role: RoleAssistant, Content: "我要调工具", Thinking: "想"},
+					FinishReason: FinishReasonToolCalls,
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "abnormal_finish",
+			step: streamStep{
+				partials: []Partial{{Thinking: "想", Content: "半截"}},
+				resp: Response{
+					Message:      Message{Role: RoleAssistant, Content: "半截", Thinking: "想"},
+					FinishReason: FinishReasonLength,
+				},
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := &streamLLM{steps: []streamStep{tc.step}}
+			var got []Partial
+			rec := &spyRecorder{}
+			a := New(llm, tools.NewRegistry(), 4)
+			a.Rec = rec
+			a.OnPartial = func(p Partial) { got = append(got, p) }
+			_, err := a.Run(WithProactiveTurn(context.Background()),
+				[]Message{{Role: RoleUser, Kind: KindInject, Content: "<proactive_wake>"}})
+			if tc.wantErr && err == nil {
+				t.Fatal("expected turn failure")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("failed proactive turn leaked visible deltas: %+v", got)
+			}
+			for _, m := range rec.msgs {
+				if m.Role == RoleAssistant {
+					t.Fatalf("failed proactive turn persisted assistant row: %+v", m)
+				}
+			}
+		})
+	}
+
+	// 取消：模型无视取消仍返回文本，同样不得广播/落库。
+	ctx, cancel := context.WithCancel(context.Background())
+	llm := &cancelStreamLLM{cancel: cancel, content: "不该出现的消息"}
+	var got []Partial
+	rec := &spyRecorder{}
+	a := New(llm, tools.NewRegistry(), 4)
+	a.Rec = rec
+	a.OnPartial = func(p Partial) { got = append(got, p) }
+	_, err := a.Run(WithProactiveTurn(ctx),
+		[]Message{{Role: RoleUser, Kind: KindInject, Content: "<proactive_wake>"}})
+	var ie *InterruptedError
+	if !errors.As(err, &ie) {
+		t.Fatalf("err = %v, want *InterruptedError", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("cancelled proactive turn leaked deltas: %+v", got)
+	}
+	for _, m := range rec.msgs {
+		if m.Role == RoleAssistant {
+			t.Fatalf("cancelled proactive turn persisted assistant row: %+v", m)
+		}
+	}
+}
+
+type cancelStreamLLM struct {
+	cancel  context.CancelFunc
+	content string
+}
+
+func (c *cancelStreamLLM) Chat(_ context.Context, _ []Message, _ []tools.Spec, onPartial func(Partial)) (Response, error) {
+	if onPartial != nil {
+		onPartial(Partial{Content: c.content, Thinking: "想"})
+	}
+	c.cancel()
+	return Response{
+		Message:      Message{Role: RoleAssistant, Content: c.content, Thinking: "想"},
+		FinishReason: FinishReasonStop,
+	}, nil
+}
+
+// finish_reason=tool_calls 但 tool_calls 为空：必须在 push 之前拒绝，失败路径
+// 不落任何带 content/thinking 的 assistant 行；异常 finish_reason 同样不落。
+func TestToolCallsWithoutCallsRejectedBeforePush(t *testing.T) {
+	for _, proactive := range []bool{false, true} {
+		name := "normal"
+		if proactive {
+			name = "proactive"
+		}
+		t.Run(name, func(t *testing.T) {
+			reg := tools.NewRegistry()
+			llm := &stubLLM{script: []Response{{
+				Message:      Message{Role: RoleAssistant, Content: "我要调工具", Thinking: "想"},
+				FinishReason: FinishReasonToolCalls,
+			}}}
+			rec := &spyRecorder{}
+			a := New(llm, reg, 4)
+			a.Rec = rec
+			var got []Partial
+			a.OnPartial = func(p Partial) { got = append(got, p) }
+			ctx := context.Background()
+			if proactive {
+				ctx = WithProactiveTurn(ctx)
+			}
+			hist, err := a.Run(ctx, []Message{{Role: RoleUser, Content: "hi"}})
+			if err == nil || !strings.Contains(err.Error(), "no tool calls") {
+				t.Fatalf("err = %v, want missing-tool-calls rejection", err)
+			}
+			if hist != nil {
+				t.Fatalf("fatal error must return nil history, got %+v", hist)
+			}
+			if len(rec.msgs) != 0 {
+				t.Fatalf("rejected response must not persist any row: %+v", rec.msgs)
+			}
+			if proactive && len(got) != 0 {
+				t.Fatalf("malformed proactive turn leaked deltas: %+v", got)
+			}
+		})
+	}
+
+	// 普通轮异常 finish_reason（length/content_filter）：失败路径不落库。
+	llm := &stubLLM{script: []Response{{
+		Message:      Message{Role: RoleAssistant, Content: "被截断的半句", Thinking: "想"},
+		FinishReason: FinishReasonLength,
+	}}}
+	rec := &spyRecorder{}
+	a := New(llm, tools.NewRegistry(), 4)
+	a.Rec = rec
+	if _, err := a.Run(context.Background(), []Message{{Role: RoleUser, Content: "hi"}}); err == nil {
+		t.Fatal("abnormal finish must fail the turn")
+	}
+	if len(rec.msgs) != 0 {
+		t.Fatalf("abnormal finish must not persist assistant content: %+v", rec.msgs)
+	}
+}

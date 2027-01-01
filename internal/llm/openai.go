@@ -78,6 +78,9 @@ func (c Client) Chat(ctx context.Context, history []agent.Message, specs []tools
 	defer cancel()
 	started := time.Now()
 	resp, err := c.chat(ctx, history, specs, onPartial)
+	if err != nil {
+		err = providerError(err)
+	}
 	// 请求级日志：只打计数与耗时，不打正文与凭据（plan §4.1 隐私口径）。
 	attrs := []any{"model", c.model, "duration_ms", time.Since(started).Milliseconds()}
 	if resp.Message.Usage != nil {
@@ -230,6 +233,20 @@ var contextLengthMarkers = []string{
 	"context_length_exceeded", "prompt_too_long", "maximum context length",
 	"context length", "context window", "too many tokens", "prompt is too long",
 	"reduce the length",
+}
+
+// providerError 把端点/网络/超时/空响应等调用失败包成 agent.ProviderError：
+// runner 据此给普通用户轮返回通用「模型调用失败」文案，原始详情只进日志。
+// 幂等：已包装的错误原样返回。
+func providerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *agent.ProviderError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return &agent.ProviderError{Err: err}
 }
 
 // classify 把端点的上下文超长错误包装为 agent.ContextLengthError：从报文

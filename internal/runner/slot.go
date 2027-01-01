@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -181,6 +183,9 @@ func (s *slot) runTurn(in TurnInput) {
 	s.curProactive = in.Proactive
 	cancelNow := in.Proactive && s.proactiveCancelPending
 	s.proactiveCancelPending = false
+	// 轮前快照：主动轮失败/空输出/取消要回滚到隐藏 inject 行写入之前
+	// （连该行一起），绝不能把失败轮的 next（nil）写回槽位历史。
+	beforeTurn := slices.Clone(s.history)
 	s.mu.Unlock()
 	if cancelNow {
 		cancel()
@@ -208,19 +213,25 @@ func (s *slot) runTurn(in TurnInput) {
 		userMsg.Kind = agent.KindInject
 	}
 	sessCtx := scope.WithSession(s.slotCtx, s.sessionID)
-	if _, err := s.manager.store.Append(sessCtx, userMsg); err != nil {
+	userID, err := s.manager.store.Append(sessCtx, userMsg)
+	if err != nil {
 		cancel()
 		s.finishTurn(turnID, seq, started, "error", err, in.Proactive)
 		return
 	}
 	s.mu.Lock()
 	s.history = append(s.history, userMsg)
+	// 轮前视图快照（已含本轮 user 行）：普通轮失败时恢复到这里，既保住
+	// 既有历史，也不把失败的 next（LLM 报错时是 nil）写回。
+	baseHistory := slices.Clone(s.history)
 	s.mu.Unlock()
 
-	next, err := s.runner(turnCtx, s.history)
-	s.mu.Lock()
-	s.history = next
-	s.mu.Unlock()
+	next, err := s.runner(turnCtx, baseHistory)
+	if in.Proactive {
+		s.commitProactive(turnID, sessCtx, userID, beforeTurn, baseHistory, next, err)
+	} else {
+		s.commitUserTurn(baseHistory, next, err)
+	}
 
 	status := "completed"
 	if err != nil {
@@ -234,6 +245,69 @@ func (s *slot) runTurn(in TurnInput) {
 	}
 	cancel()
 	s.finishTurn(turnID, seq, started, status, err, in.Proactive)
+}
+
+// hasVisibleAssistantSince 报告 next 自 start 之后是否追加了可见 assistant
+// 正文（主动轮成功的唯一口径；中间步 preamble 与 thinking 已被清空）。
+func hasVisibleAssistantSince(next []agent.Message, start int) bool {
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(next); i++ {
+		m := next[i]
+		if m.Role == agent.RoleAssistant && m.Kind == agent.KindMessage &&
+			strings.TrimSpace(m.Content) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// commitProactive 落地主动轮结果：只有产出可见 assistant 正文的成功轮才
+// 采用 next（历史留给后续用户轮带入）；失败/空输出/取消/畸形一律回滚——
+// 槽位历史恢复到轮前（不含隐藏 inject 行），会话库里本轮写入的行（inject +
+// 残留 assistant/tool）整段删除并留日志。wake 侧据此记 wake_log 事件。
+func (s *slot) commitProactive(turnID string, sessCtx context.Context, userID int64, beforeTurn, afterUser, next []agent.Message, err error) {
+	if err == nil && hasVisibleAssistantSince(next, len(afterUser)) {
+		s.mu.Lock()
+		s.history = next
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	s.history = beforeTurn
+	s.mu.Unlock()
+	deleted := int64(-1)
+	if rb, ok := s.manager.store.(HistoryRollback); ok && userID > 0 {
+		n, derr := rb.DeleteMessagesFrom(sessCtx, s.sessionID, userID)
+		if derr != nil {
+			slog.Warn("runner: proactive rollback delete failed",
+				"session", s.sessionID, "turn", turnID, "err", derr)
+		} else {
+			deleted = n
+		}
+	}
+	slog.Info("runner: proactive turn rolled back", "session", s.sessionID,
+		"turn", turnID, "rows_deleted", deleted, "err", err)
+}
+
+// commitUserTurn 落地普通轮结果：成功采用 next；中断与 MaxSteps 保留部分
+// 进度（可续跑）；其它失败（LLM/落库/拦截等）恢复轮前快照，不把失败轮的
+// next 写回槽位历史，否则下一条用户轮的历史只剩新消息。
+func (s *slot) commitUserTurn(base, next []agent.Message, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.history = next
+		return
+	}
+	var ie *agent.InterruptedError
+	var me *agent.MaxStepsError
+	if (errors.As(err, &ie) || errors.As(err, &me)) && next != nil {
+		s.history = next
+		return
+	}
+	s.history = base
 }
 
 // finishTurn 写 turn_end 控制行并广播终局；幂等（重复调用只发一次）。
@@ -257,7 +331,20 @@ func (s *slot) finishTurn(turnID string, seq int, started time.Time, status stri
 	}
 	s.mu.Unlock()
 	if err != nil {
-		outcome.Error = err.Error()
+		switch {
+		case proactive:
+			// 主动轮失败静默：原始错误只进服务端日志，turn_end 不下发错误文案。
+			slog.Warn("runner: proactive turn failed",
+				"session", s.sessionID, "turn", turnID, "err", err)
+		case agent.IsProviderError(err):
+			// provider 失败：面客只给通用文案，原始详情只进日志。
+			slog.Warn("runner: provider call failed",
+				"session", s.sessionID, "turn", turnID, "err", err)
+			outcome.ErrorCode = ErrorCodeProvider
+			outcome.Error = ProviderErrorMessage
+		default:
+			outcome.Error = err.Error()
+		}
 	}
 	// 轮次终态落库：agent.Message.Kind=turn_end 控制行，Content 是 outcome JSON。
 	row, rowErr := sessionControlRow(agent.KindTurnEnd, outcome)

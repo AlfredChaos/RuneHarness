@@ -545,3 +545,43 @@ func TestCronResolveSubjectFromSessionWhenBindingEmpty(t *testing.T) {
 		t.Fatalf("cron turn scope subject = %v, want [app]", h.subjects)
 	}
 }
+
+// 定时任务投递失败/空输出时触发 OnDeliveryFailed 回调（自我 cron 据此推进
+// 未回复退避）；成功不触发。
+func TestCronOnDeliveryFailedCallback(t *testing.T) {
+	cases := []struct {
+		name  string
+		fail  error
+		empty bool
+		want  int
+	}{
+		{name: "failure", fail: errors.New("llm unavailable"), want: 1},
+		{name: "empty", empty: true, want: 1},
+		{name: "success", want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newChatStore()
+			h := &cronHarness{store: store, fail: tc.fail, empty: tc.empty, reply: "晚点聊"}
+			mgr, _, _, cr := newCronFixture(t, h)
+			var fired []cron.Event
+			cr.cfg.OnDeliveryFailed = func(key ChatKey, ev cron.Event) {
+				fired = append(fired, ev)
+			}
+			ev := cron.Event{Task: cron.Task{
+				ID: "job-self", Prompt: "找我聊两句", Tenant: "local", ChatID: "main",
+				Origin: cron.OriginSelf,
+			}}
+			if err := cr.Handle(context.Background(), ev); err != nil {
+				t.Fatal(err)
+			}
+			waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+			if len(fired) != tc.want {
+				t.Fatalf("OnDeliveryFailed fired %d times: %+v, want %d", len(fired), fired, tc.want)
+			}
+			if tc.want > 0 && fired[0].Task.ID != "job-self" {
+				t.Fatalf("callback event task = %q, want job-self", fired[0].Task.ID)
+			}
+		})
+	}
+}

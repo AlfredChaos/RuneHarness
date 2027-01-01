@@ -227,6 +227,13 @@ type TurnInput struct {
 	Proactive bool
 }
 
+// ProviderErrorMessage 是普通用户轮遇到 LLM provider 失败时下发的面客文案：
+// 原始 provider 详情只进服务端日志，不透传客户端。
+const (
+	ErrorCodeProvider    = "provider_error"
+	ProviderErrorMessage = "模型调用失败，请联系开发者解决"
+)
+
 // TurnOutcome 是轮次终局，由 turn_end 事件的 data 携带。
 type TurnOutcome struct {
 	Status       string       `json:"status"` // completed | interrupted | error | crashed
@@ -235,6 +242,7 @@ type TurnOutcome struct {
 	Usage        *agent.Usage `json:"usage,omitempty"`
 	PromptTokens int          `json:"prompt_tokens,omitempty"` // 最近一条 assistant usage 的 prompt 计数
 	SystemBytes  int          `json:"system_bytes,omitempty"`  // 视图首条 system 消息的字节数
+	ErrorCode    string       `json:"error_code,omitempty"`    // provider_error：LLM provider 失败（普通用户轮）
 	Error        string       `json:"error,omitempty"`
 }
 
@@ -342,6 +350,13 @@ type SessionStore interface {
 	CreateSession(ctx context.Context, meta session.Meta) (session.Session, error)
 	Append(ctx context.Context, msg agent.Message) (int64, error)
 	LoadHistory(ctx context.Context, sessionID string) ([]agent.Message, error)
+}
+
+// HistoryRollback 由会话存储可选实现：删除某会话 id >= fromID 的行。主动
+// 唤醒轮失败/空输出/取消时据此回滚本轮落库的隐藏 inject 行与残留的
+// assistant/tool 行（sqlite.Store 满足）。
+type HistoryRollback interface {
+	DeleteMessagesFrom(ctx context.Context, sessionID string, fromID int64) (int64, error)
 }
 
 // Manager 管理 (TenantID,Channel,ChatID) -> slot 的映射。

@@ -334,6 +334,12 @@ func main() {
 			if env.MemoryGuide == "" && mem != nil {
 				env.MemoryGuide = mem.ChatGuide()
 			}
+			// 主动轮 system 的记忆说明用只读口径（配合 proactiveEnv 收窄的
+			// 工具清单）：主动轮 schema 层只放开 read/list/about/history。
+			proactiveGuide := ""
+			if mem != nil {
+				proactiveGuide = mem.ReadOnlyGuide()
+			}
 			// 记忆常驻：每轮比对 memory_log 版本，变了才用 Render 的新块
 			// 重建 system——dream 写完规则下一轮生效，位置固定在最前。
 			// 分层路由（L0 必达 / L1 pinned / L2 索引）在 memory.renderInject，
@@ -342,26 +348,34 @@ func main() {
 			// 避免本槽记忆泄漏到别的 chat 的 system。
 			var mu sync.Mutex
 			sysVer := int64(-1)
-			var sys agent.Message
-			rebuild := func(ctx context.Context) agent.Message {
+			var sys, sysProactive agent.Message
+			rebuild := func(ctx context.Context, proactive bool) agent.Message {
 				mu.Lock()
 				defer mu.Unlock()
+				pick := func() agent.Message {
+					if proactive {
+						return sysProactive
+					}
+					return sys
+				}
 				first := sys.Role == ""
 				if first {
 					sys = agent.Message{Role: agent.RoleSystem, Content: prompt.BuildBot(env)}
+					sysProactive = agent.Message{Role: agent.RoleSystem,
+						Content: prompt.BuildBot(proactiveEnv(env, proactiveGuide))}
 				}
 				if mem == nil {
-					return sys
+					return pick()
 				}
 				v, err := mem.Version(ctx)
 				if err != nil || v == sysVer {
-					return sys
+					return pick()
 				}
 				// RenderForSystem：块真进 system 才记使用信号（Render 是只读预览）。
 				r, err := mem.RenderForSystem(ctx)
 				if err != nil {
 					slog.Warn("memory render failed", "err", err)
-					return sys
+					return pick()
 				}
 				slotEnv := env
 				slotEnv.MemoryBody = r.Text
@@ -381,8 +395,10 @@ func main() {
 					"version", r.Version, "reason", reason)
 				sysVer = v
 				sys = agent.Message{Role: agent.RoleSystem, Content: prompt.BuildBot(slotEnv)}
+				sysProactive = agent.Message{Role: agent.RoleSystem,
+					Content: prompt.BuildBot(proactiveEnv(slotEnv, proactiveGuide))}
 				warnPostBudget(comp.Config(), sys.Content)
-				return sys
+				return pick()
 			}
 			return runner.TurnRunner(func(turnCtx context.Context, history []agent.Message) ([]agent.Message, error) {
 				// slot 会把上一轮返回的历史原样回传：剥掉旧的 sys 再挂，保证恰好一份。
@@ -400,7 +416,7 @@ func main() {
 						history[n-1].Content = replace
 					}
 				}
-				return tr(turnCtx, append([]agent.Message{rebuild(turnCtx)}, history...))
+				return tr(turnCtx, append([]agent.Message{rebuild(turnCtx, agent.IsProactiveTurn(turnCtx))}, history...))
 			}), nil
 		},
 	}, store, store)
@@ -457,6 +473,21 @@ func main() {
 					slog.Warn("wake: log self cron send failed", "task", ev.Task.ID, "err", err)
 				}
 			}
+			// 模型自建 cron 投递失败/空输出：失败说明是可见主动触达，推进
+			// 未回复退避（用户明确要求的提醒不占额度也不推进）。
+			cronRunCfg.OnDeliveryFailed = func(key runner.ChatKey, ev cron.Event) {
+				sid := ""
+				sctx := scope.WithScope(context.Background(), scope.Scope{
+					TenantID: key.TenantID, Workspace: wd,
+				})
+				if s, err := store.GetBinding(sctx, key.TenantID, key.Channel, key.ChatID); err == nil {
+					sid = s
+				}
+				if _, err := wake.RecordCronFailure(context.Background(), wakeStore,
+					key.TenantID, key.ChatID, sid, ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
+					slog.Warn("wake: record self cron failure failed", "task", ev.Task.ID, "err", err)
+				}
+			}
 		}
 		cronRun = runner.NewCronRunner(mgr, cronSched, store, cronRunCfg)
 		go cronRun.Run(context.Background())
@@ -503,6 +534,19 @@ func main() {
 	if mem != nil && cfg.MemoryDream {
 		mem.DreamOnExit(scope.WithScope(context.Background(), gwScope))
 	}
+}
+
+// proactiveEnv 返回主动唤醒轮使用的 system 环境：工具清单只列主动轮白名单
+// （get_current_time + 只读 memory；memory 的 schema 描述同样裁成只读 op），
+// 记忆说明换成只读口径。主动轮 tool schema 在 agent 层已收窄，system 文案
+// 必须与之一致，不能把 cron/写记忆等不可用工具列给模型。
+func proactiveEnv(env prompt.Env, readOnlyGuide string) prompt.Env {
+	out := env
+	out.Tools = agent.ProactiveSpecs(env.Tools)
+	if readOnlyGuide != "" {
+		out.MemoryGuide = readOnlyGuide
+	}
+	return out
 }
 
 // botTools 是 bot 暴露给模型的完整工具面：get_current_time、cron 三件套

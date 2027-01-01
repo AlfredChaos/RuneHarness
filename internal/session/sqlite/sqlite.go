@@ -475,6 +475,39 @@ func (s *Store) loadView(ctx context.Context, sc scope.Scope, sessionID string, 
 	return session.Fold(rows)
 }
 
+// DeleteMessagesFrom 删除会话里 id >= fromID 的行，返回删除行数。主动唤醒
+// 轮失败/空输出/取消时用：调用方以本轮隐藏 inject 行的行 id 为水印，整段
+// 移除该轮落库的 inject 行与残留 assistant/tool 行，重启后 LoadHistory 也
+// 不会再加载它们。租户校验与 Append 同口径。
+func (s *Store) DeleteMessagesFrom(ctx context.Context, sessionID string, fromID int64) (int64, error) {
+	sc, err := scope.FromContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.checkTenant(ctx, sc, sessionID); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM messages WHERE session_id = ? AND id >= ?`, sessionID, fromID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`,
+		time.Now().UnixMilli(), sessionID); err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
 // LoadRawHistory 按 id 升序返回全部原始行（含控制行），审计用。
 func (s *Store) LoadRawHistory(ctx context.Context, sessionID string) ([]agent.Message, error) {
 	sc, err := scope.FromContext(ctx)
