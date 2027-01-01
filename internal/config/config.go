@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -66,6 +67,38 @@ const (
 	defaultContextTokens   = 200_000
 	defaultMaxOutputTokens = 8192
 )
+
+// DefaultTimezone 是未配置 RUNE_TZ 时的用户时区。容器 TZ=UTC 不影响工具与
+// runtime-context：两者都从这里取同一个时区，避免 09:39 CST 被显示成 01:39 UTC。
+const DefaultTimezone = "Asia/Shanghai"
+
+// Timezone 返回用户时区名：RUNE_TZ 为合法 IANA 名称时用它，未设置或非法时
+// 回落 DefaultTimezone。
+func Timezone() string {
+	name := strings.TrimSpace(os.Getenv("RUNE_TZ"))
+	if name != "" {
+		if _, err := time.LoadLocation(name); err == nil {
+			return name
+		}
+	}
+	return DefaultTimezone
+}
+
+// Location 返回 Timezone() 对应的时区；命名时区加载失败（未嵌入 tzdata 的
+// 二进制跑在 alpine 等无 zoneinfo 环境）时回落固定 +08:00，保证偏移与默认
+// 时区一致。
+func Location() *time.Location {
+	name := strings.TrimSpace(os.Getenv("RUNE_TZ"))
+	if name != "" {
+		if l, err := time.LoadLocation(name); err == nil {
+			return l
+		}
+	}
+	if l, err := time.LoadLocation(DefaultTimezone); err == nil {
+		return l
+	}
+	return time.FixedZone("CST", 8*3600)
+}
 
 // modelWindows 是常见模型家族的上下文窗口表，按名称前缀匹配，命中前缀
 // 最长者胜出。表是粗口径：端点改名、版本升级都会让它过期，兜底链是

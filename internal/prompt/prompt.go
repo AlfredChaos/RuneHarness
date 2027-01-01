@@ -75,6 +75,10 @@ const Identity = `<约定>
 - 复杂输出尽可能使用可视化的表达方式，善用表格、mermaid、时序图、流程图等拆解复杂逻辑。
 - 终端只能把 mermaid 的 graph/flowchart、sequenceDiagram、erDiagram 渲染成字符图，其他图类型会显示为源码；需要其他图时直接用字符画在代码块里。`
 
+// TimeRule 是时间权威源说明：当前时间只由请求级 <runtime-context> 提供，
+// 其余消息（含历史与摘要）里的时间表述只作参考，模型不得据此推断现在几点。
+const TimeRule = "时间只以每次请求中的 <runtime-context> 块为准，不要凭聊天内容推测当前时间。"
+
 // Env 是启动时采集的运行环境。
 type Env struct {
 	Tools       []tools.Spec // 已注册工具
@@ -91,6 +95,8 @@ type Env struct {
 func Build(e Env) string {
 	var b strings.Builder
 	b.WriteString(Identity)
+	b.WriteString("\n\n## 时间\n")
+	b.WriteString(TimeRule)
 
 	if e.Soul != "" {
 		b.WriteString("\n\n## 人设\n")
@@ -127,6 +133,8 @@ func BuildBot(e Env) string {
 	} else {
 		b.WriteString("你是一个在 IM 里陪用户的助手，简短、有温度、像真人。")
 	}
+	b.WriteString("\n\n## 时间\n")
+	b.WriteString(TimeRule)
 	if len(e.Tools) > 0 {
 		b.WriteString("\n\n## 工具\n你可用的工具（按 schema 调用）：")
 		for _, s := range e.Tools {

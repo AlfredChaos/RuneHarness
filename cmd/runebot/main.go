@@ -523,44 +523,91 @@ func cronFireHandler(dispatch func(cron.Event)) func(cron.Event) {
 	}
 }
 
-// runtimeDecorate 是当前用户消息的请求级装饰：在末尾追加
-// <runtime-context> 块（当前时间 + 距上一条用户消息的间隔）。
-// 只改写发送副本——history 与落库行不带这块（agent.Agent.Decorate）。
+// runtimeNow 是 runtimeDecorate 的时钟；测试替换为固定时刻。
+var runtimeNow = time.Now
+
+// runtimeDecorate 是请求级运行时装饰，只改发送副本（history 与落库行不变，
+// 见 agent.Agent.Decorate）：
+//   - 历史渲染：每条 user 消息（摘要行除外）头部加 [MM-DD HH:MM]，跨天首条
+//     前插 ——— MM-DD ——— 分隔线，模型能读出绝对日期；
+//   - 独立 runtime 块：当前时间（用户时区）+ 距上一条真实用户消息的间隔，
+//     作为单独一条消息插在最后一条非摘要 user 消息之前。用户轮、cron/通知
+//     inject 轮、工具续步每轮请求都带，不再挂到上一条旧用户消息上。
 func runtimeDecorate(_ context.Context, view []agent.Message) []agent.Message {
 	if len(view) == 0 {
 		return view
 	}
-	last := -1
-	for i := len(view) - 1; i >= 0; i-- {
-		if view[i].Role == agent.RoleUser && view[i].Kind == agent.KindMessage {
-			last = i
-			break
+	now := runtimeNow()
+	loc := config.Location()
+	out := slices.Clone(view)
+
+	prevDay := ""
+	for i := range out {
+		m := &out[i]
+		if m.Role != agent.RoleUser || m.Kind == agent.KindSummary || m.CreatedAt <= 0 {
+			continue
 		}
+		t := time.UnixMilli(m.CreatedAt).In(loc)
+		day := t.Format("01-02")
+		var b strings.Builder
+		if prevDay != "" && day != prevDay {
+			fmt.Fprintf(&b, "——— %s ———\n", day)
+		}
+		fmt.Fprintf(&b, "[%s] ", t.Format("01-02 15:04"))
+		m.Content = b.String() + m.Content
+		prevDay = day
 	}
-	if last < 0 {
-		return view
-	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n<runtime-context>当前时间 %s", shanghaiNow().Format("2006-01-02 15:04 (MST)"))
-	if gap := lastUserGap(view[:last]); gap > 0 {
+	cur := now.In(loc)
+	fmt.Fprintf(&b, "<runtime-context>当前时间 %s %s（%s）",
+		cur.Format("2006-01-02 15:04"), weekdayCN[cur.Weekday()], config.Timezone())
+	if gap := prevUserGap(view, now); gap > 0 {
 		fmt.Fprintf(&b, "；距上一条消息 %s", formatGap(gap))
 	}
 	b.WriteString("</runtime-context>")
-	out := slices.Clone(view)
-	out[last].Content += b.String()
+	block := agent.Message{Role: agent.RoleUser, Kind: agent.KindInject, Content: b.String()}
+
+	// 插在最后一条非摘要 user 消息之前：块独立存在，同时保住"最后一条
+	// user 消息是本轮输入"的协议语义（附件只随本轮输入发送，见 llm.toParams）。
+	at := len(out)
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role == agent.RoleUser && out[i].Kind != agent.KindSummary {
+			at = i
+			break
+		}
+	}
+	out = append(out, agent.Message{})
+	copy(out[at+1:], out[at:])
+	out[at] = block
 	return out
 }
 
-// lastUserGap 返回最近一条真实用户消息距现在的时长；无时间信息时为 0。
-func lastUserGap(view []agent.Message) time.Duration {
+// prevUserGap 返回本轮触发前的最近一条真实用户消息距现在的时长；无时间
+// 信息时为 0。本轮触发是最后一条非摘要 user 消息（用户轮为当前输入，
+// cron/通知轮为 inject）；从它往前找真实用户消息——cron 轮仍能报出"距上一条
+// 消息 18 小时"，时间块本身不落到那条旧消息上。
+func prevUserGap(view []agent.Message, now time.Time) time.Duration {
+	trigger := -1
 	for i := len(view) - 1; i >= 0; i-- {
+		if view[i].Role == agent.RoleUser && view[i].Kind != agent.KindSummary {
+			trigger = i
+			break
+		}
+	}
+	for i := trigger - 1; i >= 0; i-- {
 		m := view[i]
 		if m.Role == agent.RoleUser && m.Kind == agent.KindMessage && m.CreatedAt > 0 {
-			return time.Since(time.UnixMilli(m.CreatedAt))
+			if gap := now.Sub(time.UnixMilli(m.CreatedAt)); gap > 0 {
+				return gap
+			}
+			return 0
 		}
 	}
 	return 0
 }
+
+var weekdayCN = [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
 
 // formatGap 把间隔压成口语量级："3 分钟" / "5 小时" / "3 天"。
 // 天数四舍五入：47 小时说"2 天"，不说"1 天"（模型会把 1 天转述成"昨天"）。
@@ -574,16 +621,6 @@ func formatGap(d time.Duration) string {
 		return fmt.Sprintf("%d 天", int(math.Round(d.Hours()/24)))
 	}
 }
-
-var shanghai = func() *time.Location {
-	l, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		return time.FixedZone("CST", 8*3600)
-	}
-	return l
-}()
-
-func shanghaiNow() time.Time { return time.Now().In(shanghai) }
 
 // windowSource 报告上下文窗口的取值来源，便于排查窗口错配。
 func windowSource() string {

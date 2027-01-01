@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"runeharness/internal/config"
 )
 
-// CurrentTime 返回当前时间，可选 IANA 时区。
+// CurrentTime 返回当前时间，可选 IANA 时区；缺省用用户时区（RUNE_TZ /
+// Asia/Shanghai），与 runtime-context 的时区一致。
 type CurrentTime struct{}
 
 func (CurrentTime) Spec() Spec {
@@ -17,7 +20,7 @@ func (CurrentTime) Spec() Spec {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"timezone": map[string]any{"type": "string", "description": "IANA timezone, e.g. Asia/Shanghai; defaults to local"},
+				"timezone": map[string]any{"type": "string", "description": "IANA timezone, e.g. Asia/Shanghai; defaults to the user timezone (RUNE_TZ or Asia/Shanghai)"},
 			},
 		},
 	}
@@ -32,7 +35,7 @@ func (CurrentTime) Run(_ context.Context, raw json.RawMessage) (string, error) {
 			return "", fmt.Errorf("invalid arguments: %w", err)
 		}
 	}
-	loc := time.Local
+	loc := config.Location()
 	if args.Timezone != "" {
 		l, err := time.LoadLocation(args.Timezone)
 		if err != nil {
