@@ -785,3 +785,283 @@ func TestGateLogRedactsMessageQuotes(t *testing.T) {
 		t.Fatalf("unexpected content: %q", gate2.GateAngle)
 	}
 }
+
+// gate 每日上限边界：当天前 3 个候选已各调过一次 gate（SKIP），第 4 次（也是
+// 默认上限 4 允许的最后一次）gate GO 必须送达——投递前复查不能把本次候选
+// 自己的 gate 日志算进上限，否则第 4 次 GO 会被 gate_daily_cap 误杀。
+func TestGateDailyCapBoundaryAllowsLastGateGo(t *testing.T) {
+	rf := newRunnerFixture(t)
+	for i := range 3 {
+		if err := rf.w.Log(context.Background(), LogEntry{
+			At:       rf.now.Add(-time.Duration(3-i) * time.Minute),
+			TenantID: testTenant, ChatID: testChat,
+			IntentID: fmt.Sprintf("prev-%d", i), Stage: StageGate,
+			GateResult: "skip", Outcome: OutcomeSkipped,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.push(replyText("在吗？", &agent.Usage{Prompt: 900, Completion: 20}), nil)
+	rf.handle(id)
+
+	if n := rf.gateLLM.callCount(); n != 1 {
+		t.Fatalf("gate calls = %d, want 1", n)
+	}
+	if n := rf.proactiveRuns.Load(); n != 1 {
+		t.Fatalf("4th gate GO must still deliver, proactiveRuns=%d", n)
+	}
+	if got := rf.visibleAssistantTexts(); len(got) != 1 || got[0] != "在吗？" {
+		t.Fatalf("visible texts = %v, want [在吗？]", got)
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageTurn || last.Outcome != OutcomeSent {
+		t.Fatalf("last log = %+v, want full_turn/sent", last)
+	}
+	for _, l := range logs {
+		if l.IntentID == id && l.Stage == StageDelivery && l.HardFilterReason == ReasonGateDailyCap {
+			t.Fatalf("4th gate GO was wrongly dropped by gate_daily_cap: %+v", l)
+		}
+	}
+}
+
+// gate 每日上限配成 1 时，第一次（也是唯一允许的）gate GO 必须能送达。
+func TestGateMaxPerDayOneStillSends(t *testing.T) {
+	rf := newRunnerFixture(t)
+	rf.run.limits.GateMaxPerDay = 1
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.push(replyText("想起你说今天复查，顺利吗？", nil), nil)
+	rf.handle(id)
+
+	if n := rf.gateLLM.callCount(); n != 1 {
+		t.Fatalf("gate calls = %d, want 1", n)
+	}
+	if n := rf.proactiveRuns.Load(); n != 1 {
+		t.Fatalf("gate cap=1 must still deliver the first GO, runs=%d", n)
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageTurn || last.Outcome != OutcomeSent {
+		t.Fatalf("last log = %+v, want full_turn/sent", last)
+	}
+
+	// 第二个候选：今日 gate 配额已用尽 → 不再调用 gate，直接 dropped。
+	id2 := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(2*time.Hour)).ID
+	rf.handle(id2)
+	if n := rf.gateLLM.callCount(); n != 1 {
+		t.Fatalf("gate cap=1 must block further gate calls, calls=%d", n)
+	}
+	if st := rf.intentState(id2); st != StateDropped {
+		t.Fatalf("second intent state = %s, want dropped", st)
+	}
+}
+
+// 安静时段边界：22:59:58.5 通过复查（距 23:00 只有 1.5s），完整轮等待上限
+// 必须截到边界前（0.5s），慢模型来不及产出 → 超时撤销、静默、不留消息。
+func TestQuietHoursBoundaryCapsTurnWait(t *testing.T) {
+	rf := newRunnerFixture(t)
+	loc := testLocation(t)
+	rf.now = time.Date(2027, 3, 1, 22, 59, 58, 500_000_000, loc)
+	rf.run.cfg.TurnWait = 2 * time.Second
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(30*time.Minute)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.setBlock(true)
+
+	started := time.Now()
+	rf.handle(id)
+	elapsed := time.Since(started)
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("turn wait was not capped before quiet hours: elapsed=%s", elapsed)
+	}
+	if got := rf.visibleAssistantTexts(); len(got) != 0 {
+		t.Fatalf("timed-out pre-quiet turn must not leave visible text: %v", got)
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageTurn || last.Outcome != OutcomeSilent {
+		t.Fatalf("last log = %+v, want full_turn/silent", last)
+	}
+}
+
+// 安静时段边界：22:59:59.7 离 23:00 不足安全余量（1s），本轮不开口，
+// 直接按 quiet_hours 丢弃（不提交完整轮、不留消息）。
+func TestQuietHoursBoundaryTooCloseDrops(t *testing.T) {
+	rf := newRunnerFixture(t)
+	loc := testLocation(t)
+	rf.now = time.Date(2027, 3, 1, 22, 59, 59, 700_000_000, loc)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(30*time.Minute)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.push(replyText("这条不该出现", nil), nil)
+	rf.handle(id)
+
+	if n := rf.gateLLM.callCount(); n != 1 {
+		t.Fatalf("gate calls = %d, want 1", n)
+	}
+	if n := rf.runs.Load(); n != 0 {
+		t.Fatalf("too-close-to-quiet GO must not start a turn, runs=%d", n)
+	}
+	if got := rf.visibleAssistantTexts(); len(got) != 0 {
+		t.Fatalf("visible texts = %v, want none", got)
+	}
+	if st := rf.intentState(id); st != StateDropped {
+		t.Fatalf("state = %s, want dropped", st)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageDelivery || last.HardFilterReason != ReasonQuietHours || last.Outcome != OutcomeDropped {
+		t.Fatalf("last log = %+v, want delivery/quiet_hours/dropped", last)
+	}
+}
+
+// 完整轮在跑时（delivering）被清扫：意图过期也不能被标 dropped(expired)，
+// 消息送出后状态为 done、只有 full_turn/sent 审计，没有矛盾日志。
+func TestSweepDuringInFlightDeliveryDoesNotClobber(t *testing.T) {
+	rf := newRunnerFixture(t)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Minute)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.push(replyText("在吗？", nil), nil)
+	sweepErr := make(chan error, 1)
+	rf.harnessLLM.setHook(func() {
+		// 完整轮进行中、意图已过期：模拟评估器 tick 触发清扫。
+		sweepErr <- rf.w.SweepQueuedExpired(context.Background(), rf.now.Add(2*time.Minute))
+	})
+	rf.handle(id)
+	if err := <-sweepErr; err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+
+	if got := rf.visibleAssistantTexts(); len(got) != 1 || got[0] != "在吗？" {
+		t.Fatalf("visible texts = %v, want [在吗？]", got)
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	logs := rf.logs()
+	sawSent := false
+	for _, l := range logs {
+		if l.IntentID == id && l.Stage == StageDelivery && l.Outcome == OutcomeDropped {
+			t.Fatalf("in-flight intent must not get drop audit: %+v", l)
+		}
+		if l.IntentID == id && l.Stage == StageTurn && l.Outcome == OutcomeSent {
+			sawSent = true
+		}
+	}
+	if !sawSent {
+		t.Fatalf("missing full_turn/sent log: %+v", logs)
+	}
+}
+
+// 主动轮中间步的 preamble 文本（先吐一句话再调工具）不落库：随后空输出或
+// LLM 失败时，用户看不到半句话，审计记 silent、不推进退避。
+func TestProactivePreambleNotVisibleWhenTurnEmptyOrFails(t *testing.T) {
+	cases := []struct {
+		name      string
+		second    agent.Response
+		secondErr error
+	}{
+		{name: "empty_after_tool", second: replyText("", nil)},
+		{name: "failure_after_tool", secondErr: errors.New("llm exploded")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rf := newRunnerFixture(t)
+			id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+			rf.gateLLM.push(gateGoReply(), nil)
+			rf.harnessLLM.push(agent.Response{
+				Message: agent.Message{
+					Role:    agent.RoleAssistant,
+					Content: "让我先看看记忆。",
+					ToolCalls: []agent.ToolCall{{ID: "c1", Name: "get_current_time",
+						Arguments: json.RawMessage(`{}`)}},
+				},
+				FinishReason: agent.FinishReasonToolCalls,
+			}, nil)
+			rf.harnessLLM.push(tc.second, tc.secondErr)
+			rf.handle(id)
+
+			if got := rf.visibleAssistantTexts(); len(got) != 0 {
+				t.Fatalf("preamble must not be visible after empty/failed turn: %v", got)
+			}
+			for _, m := range rf.rawHistory() {
+				if strings.Contains(m.Content, "让我先看看记忆") {
+					t.Fatalf("preamble text leaked into stored history: %+v", m)
+				}
+			}
+			if st := rf.intentState(id); st != StateDone {
+				t.Fatalf("state = %s, want done", st)
+			}
+			logs := rf.logs()
+			last := logs[len(logs)-1]
+			if last.Stage != StageTurn || last.Outcome != OutcomeSilent || last.Backoff != 0 {
+				t.Fatalf("last log = %+v, want full_turn/silent/backoff=0", last)
+			}
+			st, _ := rf.w.Settings(context.Background(), testTenant, testChat)
+			if st.Backoff != 0 {
+				t.Fatalf("silent turn must not increment backoff: %d", st.Backoff)
+			}
+		})
+	}
+}
+
+// gate 日志脱敏：短消息（<4 字）按整串匹配，引用"在吗"这类短句同样被
+// redact；短于 4 字的 gate 文本也按整串与消息比对。
+func TestGateLogRedactsShortMessageQuotes(t *testing.T) {
+	rf := newRunnerFixture(t)
+	rf.addUserMessage("在吗", agent.KindMessage)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.gateLLM.push(replyText(`{"go":true,"why":"她在吗，可以回一句","angle":"先问问"}`, nil), nil)
+	rf.harnessLLM.push(replyText("", nil), nil)
+	rf.handle(id)
+
+	var gate *LogEntry
+	logs := rf.logs()
+	for i := range logs {
+		if logs[i].Stage == StageGate {
+			gate = &logs[i]
+		}
+	}
+	if gate == nil {
+		t.Fatal("missing gate log")
+	}
+	if gate.GateReason != gateLogRedacted {
+		t.Fatalf("short message quote must be redacted: %q", gate.GateReason)
+	}
+	if gate.GateAngle != "先问问" {
+		t.Fatalf("unrelated angle should be kept: %q", gate.GateAngle)
+	}
+	for _, col := range rf.logTextColumns() {
+		if strings.Contains(col, "在吗") {
+			t.Fatalf("wake_log leaked short message text in %q", col)
+		}
+	}
+
+	// 直接校验匹配函数：短文本/短消息整串匹配；单字不参与（太易误伤）。
+	msgs := []agent.Message{
+		{Role: agent.RoleUser, Content: "在吗"},
+		{Role: agent.RoleAssistant, Content: "嗯"},
+	}
+	if !overlapsMessages("在吗", msgs, gateLogOverlapRunes) {
+		t.Fatal("2-rune text must match 2-rune message")
+	}
+	if !overlapsMessages("她在吗", msgs, gateLogOverlapRunes) {
+		t.Fatal("4+ rune text containing short message must match")
+	}
+	if overlapsMessages("嗯", msgs, gateLogOverlapRunes) {
+		t.Fatal("single-rune text must not match (too noisy)")
+	}
+	if overlapsMessages("好的", msgs, gateLogOverlapRunes) {
+		t.Fatal("unrelated short text must not match")
+	}
+}
