@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"runeharness/internal/agent"
+	"runeharness/internal/scope"
 
 	_ "modernc.org/sqlite" // 纯 Go 驱动，database/sql 名为 "sqlite"
 )
@@ -613,13 +614,14 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 }
 
 // SourceMessage 返回发起当前轮的 user 消息 (id, kind)：wake_note 用它校验
-// 当前是真实用户轮（kind='msg'），并把来源消息 id 从服务端取走。
+// 当前是真实用户轮（kind='msg'），并取走来源消息 id。
 //
-// 判定看"本轮发起行"而不是"最新 user 行"：PreChat 注入（todo nag、压缩
-// 提醒）会在真实用户消息之后、甚至在某一轮工具调用之后落成 role=user,
-// kind='inject' 行，看最新 user 行会把真实用户轮误拒。同时，轮次可能中途
-// 崩溃（没有 turn_end 也没有最终 assistant 行，留下一个未收尾的发起行），
-// 下个轮次的发起行必须仍然被认出来，不能退回到更早的已完成轮次。
+// 权威来源是 runner slot 写入 ctx 的本轮发起行（scope.WithTurnInitiator）：
+// slot 在落库本轮隐藏/真实 user 行之后把该行 id/kind 放进 turnCtx，工具
+// 调用链原样继承。这样不依赖从消息行历史猜测发起人——崩溃残留（缺
+// turn_end/最终 assistant）、PreChat 注入（todo nag/压缩提醒）都会让行
+// 序列本身有歧义。ctx 里的发起行会先回查本会话，确认它仍是一条 msg/
+// inject user 行后直接返回；行已被回滚删除则落到下面的兼容推断。
 //
 // 算法（从最新 user 行往回判断）：
 //  1. 最新 user 行是 'msg' → 它就是本轮发起行（真实用户轮）。
@@ -631,10 +633,34 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 //     最早一行是"干净起轮"（会话首行或紧跟 turn_end），后续 inject 是
 //     PreChat 注入，发起行取最早那行；否则最早那行是崩溃残留，最新的
 //     inject 才是新轮发起行（显式修正缺失 turn_end 的崩溃残留）。
+//     是新轮发起行（崩溃后新轮或定时注入轮）；
+//     经 ctx 路径判定；遗留路径从保守侧拒绝，避免崩溃残留让 cron/
+//     主动轮误调 wake_note）；
+//     最近边界之后最早的 user 行（既有行为）；
+//     · Q 之前紧跟 turn_end → 最新 inject 视为新轮发起行（崩溃残留的
+//     msg 后紧接 cron/主动注入）；
+//     · 否则（会话开头或上一轮最终 assistant 之后）→ Q 是本轮发起行，
+//     后续 inject 视为同轮 PreChat 注入。
 func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, string, error) {
 	if sessionID == "" {
 		return 0, "", errors.New("wake: no session in context")
 	}
+	// 1) runner slot 写入的本轮发起行：权威来源，回查确认后直接采用。
+	if init, ok := scope.TurnInitiatorFromContext(ctx); ok && init.MessageID > 0 {
+		var kind string
+		err := s.db.QueryRowContext(ctx, `SELECT kind FROM messages
+			WHERE session_id = ? AND id = ? AND role = 'user' AND kind IN ('msg', 'inject')`,
+			sessionID, init.MessageID).Scan(&kind)
+		switch {
+		case err == nil:
+			return init.MessageID, kind, nil
+		case errors.Is(err, sql.ErrNoRows):
+			// 行不存在（例如已被回滚）：继续走兼容推断。
+		default:
+			return 0, "", err
+		}
+	}
+	// 2) 遗留路径兼容推断（见函数注释）。
 	var uid int64
 	var ukind string
 	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
@@ -657,7 +683,7 @@ func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, str
 		return uid, ukind, nil
 	}
 	if p.role == "user" {
-		// 连续 user 行：找这一串里最早的一行与它之前的一行。
+		// 连续 user 行：找这串最早的一行 Q 及 Q 之前的结构行。
 		first := p
 		for {
 			q, qok, qerr := s.prevTurnRow(ctx, sessionID, first.id)
@@ -668,13 +694,13 @@ func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, str
 				first = q
 				continue
 			}
-			if !qok || q.kind == string(agent.KindTurnEnd) {
-				// 干净起轮的 user 行 + PreChat 注入：发起行是最早那行。
-				return first.id, first.kind, nil
+			if qok && q.kind == string(agent.KindTurnEnd) {
+				// 紧跟在 turn_end 后的 msg 是崩溃残留：最新 inject 才是新轮发起行。
+				return uid, ukind, nil
 			}
-			// 崩溃残留：最早那行前面是上一轮 assistant/tool 而没有 turn_end，
-			// 最新的 inject 属于新轮。
-			return uid, ukind, nil
+			// 会话开头或上一轮最终 assistant 之后：最早 user 行是本轮发起行，
+			// 后续 inject 是同轮 PreChat 注入。
+			return first.id, first.kind, nil
 		}
 	}
 	if p.role == "assistant" {
@@ -682,7 +708,7 @@ func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, str
 			// 上一轮已产出最终 assistant 回复：inject 是新轮发起行。
 			return uid, ukind, nil
 		}
-		// 工具调用中间步之后的 PreChat 注入：发起行是本轮边界后最早的 user 行。
+		// 工具调用中间步之后的同轮 PreChat 注入：发起行是本轮边界后最早的 user 行。
 		id, kind, err := s.firstUserAfterBoundary(ctx, sessionID)
 		if err != nil {
 			return 0, "", err
@@ -690,19 +716,8 @@ func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, str
 		return id, kind, nil
 	}
 	if p.role == "tool" {
-		// 工具结果之后的 PreChat 注入只在本轮确实有带 tool_calls 的 assistant
-		// 步时成立；孤立工具行是崩溃残留，inject 是新轮发起行。
-		hasStep, err := s.hasToolStepSinceBoundary(ctx, sessionID, uid)
-		if err != nil {
-			return 0, "", err
-		}
-		if hasStep {
-			id, kind, err := s.firstUserAfterBoundary(ctx, sessionID)
-			if err != nil {
-				return 0, "", err
-			}
-			return id, kind, nil
-		}
+		// 工具结果后的注入：遗留路径无法区分"同轮 PreChat 注入"与"崩溃后
+		// 新注入轮"，按保守侧把 inject 视为发起行（ctx 路径不受此限制）。
 		return uid, ukind, nil
 	}
 	return uid, ukind, nil
@@ -767,25 +782,6 @@ func (s *Store) firstUserAfterBoundary(ctx context.Context, sessionID string) (i
 		return 0, "", err
 	}
 	return id, kind, nil
-}
-
-// hasToolStepSinceBoundary 报告最近边界之后、beforeID 之前是否存在带
-// tool_calls 的 assistant 中间步（判断 tool 行后的 inject 是 PreChat 还是
-// 崩溃残留）。
-func (s *Store) hasToolStepSinceBoundary(ctx context.Context, sessionID string, beforeID int64) (bool, error) {
-	boundary, err := s.turnBoundaryID(ctx, sessionID)
-	if err != nil {
-		return false, err
-	}
-	var n int
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages
-		WHERE session_id = ? AND id > ? AND id < ?
-		  AND role = 'assistant' AND tool_calls != ''`,
-		sessionID, boundary, beforeID).Scan(&n)
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
 }
 
 // newIntentID 生成 8 位十六进制意图 id（与 cron 任务 id 同形态）。

@@ -182,7 +182,10 @@ func TestWakeNoteAllowedWithPreChatInjectionInRealTurn(t *testing.T) {
 		t.Fatalf("inject row id %d should be after real user msg %d", injectID, realID)
 	}
 	tool := NoteTool{S: sf.w, Limits: DefaultLimits(), Now: func() time.Time { return now }}
-	if _, err := tool.Run(sf.wakeCtx(), toolArgs(t, map[string]any{
+	// 生产路径由 runner slot 把本轮发起行写进 ctx；行序列本身（turn_end +
+	// msg + inject）在遗留推断下有歧义，ctx 才是发起人权威来源。
+	turnCtx := scope.WithTurnInitiator(sf.wakeCtx(), realID, scope.TurnInitiatorMsg)
+	if _, err := tool.Run(turnCtx, toolArgs(t, map[string]any{
 		"reason": "想问问她复查结果", "not_before": "2027-03-01 18:00",
 	})); err != nil {
 		t.Fatalf("wake_note must work on real user turn with PreChat injection: %v", err)

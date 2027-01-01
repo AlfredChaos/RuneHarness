@@ -232,6 +232,13 @@ func (s *slot) runTurn(in TurnInput) {
 		}
 		return
 	}
+	// 本轮发起行身份写进 ctx（权威来源）：wake_note 不再从消息行历史猜
+	// 发起人——崩溃残留与 PreChat 注入会让"最新 user 行"有歧义。
+	initKind := scope.TurnInitiatorMsg
+	if userMsg.Kind == agent.KindInject {
+		initKind = scope.TurnInitiatorInject
+	}
+	turnCtx = scope.WithTurnInitiator(turnCtx, userID, initKind)
 	s.mu.Lock()
 	s.history = append(s.history, userMsg)
 	// 轮前视图快照（已含本轮 user 行）：普通轮失败时恢复到这里，既保住
