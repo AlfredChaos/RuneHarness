@@ -160,9 +160,10 @@ type memoryView struct {
 	walk                    []walkRow         // budget walk in BodiesOf order
 }
 
-// walkRow is one step of the body-budget walk (MaxBodyBytes = 16384, stop at
-// the first overflow). in=false marks the row where the walk stopped and all
-// rows after it.
+// walkRow is one step of the legacy body-budget walk (MaxBodyBytes = 16384,
+// stop at the first overflow) kept for reconstruct diffs after issue #11 moved
+// production to L0/L1/L2 layered routing. in=false marks the row where the
+// legacy walk stopped and all rows after it.
 type walkRow struct {
 	name       string
 	bytes, cum int
@@ -171,8 +172,8 @@ type walkRow struct {
 
 // rebuildMemory replays memory_log up to version into a temporary memory DB
 // and renders the injected block through the production memory package, so
-// the budget rule (ORDER BY updated_at DESC, 4096B per body, 16384B total,
-// stop at the first overflow) is the production one.
+// the rendered block matches production (issue #11: L0/L1/L2 layered routing).
+// The walk section below still shows the legacy 16384B order for comparison.
 func rebuildMemory(memDB string, version int64) (memoryView, error) {
 	mv := memoryView{rows: map[string]memRow{}}
 	con, err := sql.Open("sqlite", "file:"+memDB+"?mode=ro")

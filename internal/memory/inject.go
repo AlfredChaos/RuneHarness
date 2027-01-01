@@ -3,82 +3,351 @@ package memory
 import (
 	"context"
 	"fmt"
-	"slices"
+	"log/slog"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
-
-// maxBodyClip 是单条常驻正文注入的字节上限。
-const maxBodyClip = 4096
 
 // indexMarker 是索引块的起始标签；回放与提取输入都靠它辨认系统注入。
 const indexMarker = "<memory-index"
 
-// renderInject 渲染注入块：索引（按画像类型分组、updated_at 倒序、
-// 配额截断）+ AlwaysInject 类型的完整正文。空间为空时返回空串——
-// 不注入任何块。indexBytes/bodyBytes 只统计块内数据量，供日志用。
-func (m *Memory) renderInject(ctx context.Context) (block string, indexBytes, bodyBytes int, err error) {
+// 分层注入默认预算（提案 v2 §2.1 / §2.5）：L0 必达 + L1 pinned + L2 索引。
+// 没有 L3——memory read 的返回是普通 tool result，可重读、可卸载。
+const (
+	defaultMaxL0Bytes      = 8192
+	defaultMaxPinnedBytes  = 11264
+	defaultMaxIndexBytes   = 8192
+	defaultProfileMaxBytes = 2048
+)
+
+// bodyBlock 是一条要常驻进 system 的记忆正文（L0 或 L1）。
+type bodyBlock struct {
+	name string
+	typ  string
+	body string
+}
+
+func (m *Memory) injectCfg() InjectCfg {
+	c := m.prof.Inject
+	if c.MaxL0Bytes <= 0 {
+		c.MaxL0Bytes = defaultMaxL0Bytes
+	}
+	if c.MaxPinnedBytes <= 0 {
+		c.MaxPinnedBytes = defaultMaxPinnedBytes
+	}
+	if c.MaxIndexBytes <= 0 {
+		c.MaxIndexBytes = defaultMaxIndexBytes
+	}
+	if c.ProfileMaxBytes <= 0 {
+		c.ProfileMaxBytes = defaultProfileMaxBytes
+	}
+	return c
+}
+
+// renderInject 渲染记忆注入块，按三层路由：
+//
+//	L0 必达   —— profile.Inject.L0 列出的规则名（SOUL 显式引用），整块正文，≤MaxL0Bytes
+//	L1 pinned —— 画像主条（第一位，≤ProfileMaxBytes）→ 具名常驻条目（Pinned，按序）
+//	             → 其余 AlwaysInject 类型条目按 tier → updated_at 倒序填充，≤MaxPinnedBytes
+//	L2 索引   —— 其余条目只出索引行，≤MaxIndexBytes
+//
+// 任何一条放不下都跳过并记入 Dropped（continue，不再 break——旧行为在第一条
+// 放不下时 break，会把后面更小或更高优先级的规则一起饿掉）。
+// L0 校验（SOUL 引用必须出现在 L0、配置的 L0 必须存在）告警并记入 MissingL0，
+// 不静默丢。空空间返回空块，但 L0 校验照做。
+func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 	heads, err := m.store.List(ctx)
-	if err != nil || len(heads) == 0 {
-		return "", 0, 0, err
+	if err != nil {
+		return Rendered{}, err
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "<memory-index updated=%q>\n", time.Now().Format(time.RFC3339))
-	// 画像序在前，辞典外类型兜底排尾。
-	ordered := append([]string{}, m.prof.Order...)
-	for _, h := range heads {
-		if !slices.Contains(ordered, h.Type) {
-			ordered = append(ordered, h.Type)
+	rows, err := m.store.BodiesOf(ctx, nil)
+	if err != nil {
+		return Rendered{}, err
+	}
+	rowByName := make(map[string]Row, len(rows))
+	for _, r := range rows {
+		rowByName[r.Name] = r
+	}
+	cfg := m.injectCfg()
+
+	// L0 校验：记忆名来自本空间的行，只能在加载空间（渲染）时比对。
+	// 两种情况都告警并记 MissingL0：
+	//  1) profile 声明为 L0 的规则在空间里找不到；
+	//  2) SOUL 正文提到的记忆名不在 L0 名单里。
+	l0Set := make(map[string]bool, len(cfg.L0))
+	for _, n := range cfg.L0 {
+		l0Set[n] = true
+	}
+	var missing []string
+	seenMissing := map[string]bool{}
+	noteMissing := func(name, why string) {
+		if seenMissing[name] {
+			return
+		}
+		seenMissing[name] = true
+		missing = append(missing, name)
+		slog.Warn("memory: L0 validation", "name", name, "reason", why)
+	}
+	for _, n := range cfg.L0 {
+		if _, ok := rowByName[n]; !ok {
+			noteMissing(n, "L0 rule missing from space")
 		}
 	}
-	truncated := false
-	for _, typ := range ordered {
+	if m.soul != "" {
 		for _, h := range heads {
-			if h.Type != typ {
-				continue
+			if !l0Set[h.Name] && referencesName(m.soul, h.Name) {
+				noteMissing(h.Name, "referenced by SOUL but not in L0")
 			}
-			line := fmt.Sprintf("- [%s] %s — %s\n", h.Type, h.Name, h.Descr)
-			if b.Len()+len(line) > m.prof.Inject.MaxIndexBytes {
-				truncated = true
-				break
-			}
-			b.WriteString(line)
 		}
-		if truncated {
+	}
+
+	if len(heads) == 0 {
+		return Rendered{MissingL0: missing}, nil
+	}
+
+	var dropped []string
+	seenDropped := map[string]bool{}
+	addDropped := func(name string) {
+		if seenDropped[name] {
+			return
+		}
+		seenDropped[name] = true
+		dropped = append(dropped, name)
+	}
+	injected := map[string]bool{}
+
+	// skipFill 记录在 L0 / 具名 pinned 层失败（超预算或超单条上限）的条目：
+	// 它们只进 L2 索引，不许被后面的「填充」逻辑换个层再塞进 L1。
+	skipFill := map[string]bool{}
+
+	// ── L0 必达 ──
+	var l0Blocks []bodyBlock
+	l0Bytes := 0
+	for _, name := range cfg.L0 {
+		r, ok := rowByName[name]
+		if !ok || injected[name] {
+			continue
+		}
+		if l0Bytes+len(r.Body) > cfg.MaxL0Bytes {
+			skipFill[r.Name] = true
+			addDropped(r.Name)
+			continue
+		}
+		l0Blocks = append(l0Blocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		injected[r.Name] = true
+		l0Bytes += len(r.Body)
+	}
+
+	// ── L1 pinned ──
+	var pinnedBlocks []bodyBlock
+	pinnedBytes := 0
+	// 画像主条：预算第一位，必须常驻（压缩/卸载不得动它）。超过 ProfileMaxBytes
+	// 按字节截断并告警，不丢条目——每轮都要知道在回复谁。
+	for _, name := range cfg.ProfileNames {
+		r, ok := rowByName[name]
+		if !ok {
+			continue
+		}
+		if injected[r.Name] {
 			break
 		}
+		body := r.Body
+		limit := min(cfg.ProfileMaxBytes, cfg.MaxPinnedBytes)
+		if len(body) > limit {
+			slog.Warn("memory: profile entry clipped", "name", r.Name,
+				"bytes", len(body), "limit", limit)
+			body = clipBytes(body, limit)
+		}
+		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: body})
+		injected[r.Name] = true
+		pinnedBytes += len(body)
+		break // 只取第一个存在的画像主条
 	}
-	if truncated {
-		b.WriteString("- …[index truncated, use memory list/read for full view]\n")
+	// 具名常驻条目（voice-ticks、硬边界……）按配置顺序占位。
+	for _, pe := range cfg.Pinned {
+		r, ok := rowByName[pe.Name]
+		if !ok || injected[r.Name] {
+			continue
+		}
+		if pe.MaxBytes > 0 && len(r.Body) > pe.MaxBytes {
+			skipFill[r.Name] = true
+			addDropped(r.Name)
+			continue
+		}
+		if pinnedBytes+len(r.Body) > cfg.MaxPinnedBytes {
+			skipFill[r.Name] = true
+			addDropped(r.Name)
+			continue
+		}
+		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		injected[r.Name] = true
+		pinnedBytes += len(r.Body)
 	}
-	b.WriteString("</memory-index>")
-	indexBytes = b.Len()
+	// 其余常驻类型条目按 tier → updated_at 倒序填 L1；装不下跳过并记 dropped。
+	var candidates []Header
+	for _, h := range heads {
+		if injected[h.Name] || skipFill[h.Name] {
+			continue
+		}
+		if !m.prof.Types[h.Type].AlwaysInject {
+			continue
+		}
+		candidates = append(candidates, h)
+	}
+	sortByTier(candidates, m.prof.Order)
+	for _, h := range candidates {
+		r, ok := rowByName[h.Name]
+		if !ok {
+			continue
+		}
+		if pinnedBytes+len(r.Body) > cfg.MaxPinnedBytes {
+			addDropped(h.Name)
+			continue
+		}
+		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		injected[r.Name] = true
+		pinnedBytes += len(r.Body)
+	}
 
-	// 常驻正文：AlwaysInject 类型整块带上，单条 4KB、总量封顶。
-	var pinned []string
-	for _, typ := range m.prof.Order {
-		if td := m.prof.Types[typ]; td.AlwaysInject {
-			pinned = append(pinned, typ)
+	// ── L2 索引：其余条目（L0/L1 已注入的不再重复） ──
+	var remaining []Header
+	for _, h := range heads {
+		if !injected[h.Name] {
+			remaining = append(remaining, h)
 		}
 	}
-	if len(pinned) > 0 {
-		rows, err := m.store.BodiesOf(ctx, pinned)
-		if err != nil {
-			return "", 0, 0, err
-		}
-		total := 0
-		for _, r := range rows {
-			body := r.Body
-			if len(body) > maxBodyClip {
-				body = clip(body, maxBodyClip)
-			}
-			if total+len(body) > m.prof.Inject.MaxBodyBytes {
-				break
-			}
-			fmt.Fprintf(&b, "\n<memory name=%q type=%q>\n%s\n</memory>", r.Name, r.Type, body)
-			total += len(body)
-		}
-		bodyBytes = total
+	sortByTier(remaining, m.prof.Order)
+	indexBlock, truncated := renderIndex(remaining, cfg.MaxIndexBytes)
+	for _, name := range truncated {
+		addDropped(name)
 	}
-	return b.String(), indexBytes, bodyBytes, nil
+
+	// 前缀稳定：L0 → L1 → L2 索引（索引最易变，放最后）。
+	var b strings.Builder
+	for _, blk := range l0Blocks {
+		fmt.Fprintf(&b, "<memory name=%q type=%q>\n%s\n</memory>\n", blk.name, blk.typ, blk.body)
+	}
+	for _, blk := range pinnedBlocks {
+		fmt.Fprintf(&b, "<memory name=%q type=%q>\n%s\n</memory>\n", blk.name, blk.typ, blk.body)
+	}
+	b.WriteString(indexBlock)
+
+	if len(dropped) > 0 {
+		slog.Warn("memory: entries dropped", "names", strings.Join(dropped, ","),
+			"l0_bytes", l0Bytes, "pinned_bytes", pinnedBytes)
+	}
+	return Rendered{
+		Text:        b.String(),
+		IndexBytes:  len(indexBlock),
+		BodyBytes:   l0Bytes + pinnedBytes,
+		L0Bytes:     l0Bytes,
+		PinnedBytes: pinnedBytes,
+		Dropped:     dropped,
+		MissingL0:   missing,
+	}, nil
+}
+
+// renderIndex 渲染 L2 索引块；装不下的行跳过并返回名字（调用方记 dropped）。
+// 预算按整块字节算，并为截断标记预留位置。
+func renderIndex(heads []Header, maxBytes int) (string, []string) {
+	if len(heads) == 0 {
+		return "", nil
+	}
+	head := fmt.Sprintf("<memory-index updated=%q>\n", time.Now().Format(time.RFC3339))
+	const tail = "</memory-index>"
+	const truncLine = "- …[index truncated, use memory list/read for full view]\n"
+	var b strings.Builder
+	b.WriteString(head)
+	limit := maxBytes - len(tail) - len(truncLine)
+	var truncated []string
+	cut := false
+	for _, h := range heads {
+		line := indexLine(h)
+		if b.Len()+len(line) > limit {
+			truncated = append(truncated, h.Name)
+			cut = true
+			continue
+		}
+		b.WriteString(line)
+	}
+	if cut {
+		b.WriteString(truncLine)
+	}
+	b.WriteString(tail)
+	return b.String(), truncated
+}
+
+// indexLine 渲染一行 L2 索引：类型 + 名字 + 一行 hook（descr）。
+// #12 要追加大小 / 更新日期 / stale 标记与 read 指引——扩展点收在这一处。
+func indexLine(h Header) string {
+	return fmt.Sprintf("- [%s] %s — %s\n", h.Type, h.Name, h.Descr)
+}
+
+// sortByTier 按画像 Order 的 tier 升序、同 tier 内 updated_at 倒序排列
+// （稳定排序：时间戳相同的条目保持存储返回的 rowid 顺序）。
+func sortByTier(heads []Header, order []string) {
+	tier := func(typ string) int {
+		for i, t := range order {
+			if t == typ {
+				return i
+			}
+		}
+		return len(order)
+	}
+	sort.SliceStable(heads, func(i, j int) bool {
+		ti, tj := tier(heads[i].Type), tier(heads[j].Type)
+		if ti != tj {
+			return ti < tj
+		}
+		return heads[i].UpdatedAt.After(heads[j].UpdatedAt)
+	})
+}
+
+// referencesName 报告 text 是否以整词形式提到 name（slug 边界不粘连
+// 字母数字/连字符/下划线），避免把 runtime-context 这类标签误判成记忆名。
+func referencesName(text, name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; ; {
+		j := strings.Index(text[i:], name)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		end := at + len(name)
+		beforeOK := at == 0 || !isNameByte(text[at-1])
+		afterOK := end == len(text) || !isNameByte(text[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		i = at + 1
+	}
+}
+
+func isNameByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' ||
+		b >= '0' && b <= '9' || b == '_' || b == '-'
+}
+
+// clipBytes 把 s 截到至多 n 字节（不切坏 UTF-8 rune），截断时以 … 结尾。
+func clipBytes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	const marker = "…"
+	limit := n - len(marker)
+	if limit <= 0 {
+		return ""
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + marker
 }

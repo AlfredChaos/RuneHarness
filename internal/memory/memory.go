@@ -17,6 +17,7 @@ type Config struct {
 	DBPath  string  // 记忆库文件；":memory:" 或空时进程内库
 	Profile Profile // 画像；零值回落 coding
 	Dream   bool    // 定时 dream 与退出收尾开关（手动 /dream 不受此限）
+	Soul    string  // 人设正文（SOUL.md）；用于校验它引用的记忆名必在 L0，可空
 }
 
 // Memory 是记忆层编排器：收拢 Store、会话存储（dream 读原始行）、
@@ -27,6 +28,7 @@ type Memory struct {
 	llm   agent.LLM
 	prof  Profile
 	cfg   Config
+	soul  string // SOUL 正文，渲染时校验 SOUL 引用的记忆名在 L0
 
 	mu    sync.Mutex
 	seen  map[string]bool // sessionID → 本进程内已注入过索引
@@ -52,7 +54,7 @@ func New(sess session.Store, llm agent.LLM, cfg Config) (*Memory, error) {
 		return nil, err
 	}
 	return &Memory{
-		store: st, sess: sess, llm: llm, prof: prof, cfg: cfg,
+		store: st, sess: sess, llm: llm, prof: prof, cfg: cfg, soul: cfg.Soul,
 		seen: map[string]bool{}, dirty: map[string]bool{},
 	}, nil
 }
@@ -91,13 +93,16 @@ func (m *Memory) InjectOnce(ctx context.Context, prompt string) (string, string)
 	if !first && !dirty {
 		return "", ""
 	}
-	block, idx, body, err := m.renderInject(ctx)
-	if err != nil || block == "" {
+	r, err := m.renderInject(ctx)
+	if err != nil || r.Text == "" {
 		return "", ""
 	}
 	slog.Info("memory: injected", "session", sc.SessionID, "space", space,
-		"index_bytes", idx, "body_bytes", body, "reason", injectReason(first, dirty))
-	return prompt + "\n\n" + block, ""
+		"l0_bytes", r.L0Bytes, "pinned_bytes", r.PinnedBytes,
+		"index_bytes", r.IndexBytes, "body_bytes", r.BodyBytes,
+		"dropped", len(r.Dropped), "missing_l0", len(r.MissingL0),
+		"reason", injectReason(first, dirty))
+	return prompt + "\n\n" + r.Text, ""
 }
 
 // injectReason 区分注入动机，仅用于日志。
@@ -112,16 +117,20 @@ func injectReason(first, dirty bool) string {
 
 // Rendered 是一次记忆块渲染的产物。
 type Rendered struct {
-	Text       string // 完整注入块（索引 + 常驻正文）
-	IndexBytes int    // 索引段字节数（日志口径）
-	BodyBytes  int    // 常驻正文字节数
-	Version    int64  // memory_log 最大 id，即"记忆是否变了"的序号
+	Text        string   // 完整注入块（L0 + L1 正文 + L2 索引）
+	L0Bytes     int      // L0 必达正文字节数
+	PinnedBytes int      // L1 pinned 正文字节数（含画像主条）
+	BodyBytes   int      // 常驻正文字节数 = L0Bytes + PinnedBytes
+	IndexBytes  int      // L2 索引段字节数（日志口径）
+	Dropped     []string // 因预算/单条上限未进常驻或索引截断的记忆名；不再静默丢
+	MissingL0   []string // L0 校验告警：配置的 L0 缺失或 SOUL 引用不在 L0 的名字
+	Version     int64    // memory_log 最大 id，即"记忆是否变了"的序号
 }
 
 // Render 返回本空间的记忆块与其版本号。runebot 每轮调用：Version 与缓存
 // 不同才重建 system——dream 写完规则，下一轮对话立即生效，位置固定在最前。
 func (m *Memory) Render(ctx context.Context) (Rendered, error) {
-	block, idx, body, err := m.renderInject(ctx)
+	r, err := m.renderInject(ctx)
 	if err != nil {
 		return Rendered{}, err
 	}
@@ -129,7 +138,8 @@ func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 	if err != nil {
 		return Rendered{}, err
 	}
-	return Rendered{Text: block, IndexBytes: idx, BodyBytes: body, Version: v}, nil
+	r.Version = v
+	return r, nil
 }
 
 // Version 返回本空间记忆的最新变更序号；仅探版本、不渲染正文，

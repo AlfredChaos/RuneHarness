@@ -188,12 +188,12 @@ A: 健康第一，那我以后不拿这个举例了
 	}
 
 	// ── 场景三：注入渲染 ──
-	block, _, _, err := m.renderInject(ctx)
+	rend, err := m.renderInject(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(block, "<memory-index") {
+	if !strings.Contains(rend.Text, "<memory-index") {
 		t.Fatal("inject block missing index")
 	}
-	t.Logf("inject block:\n%s", block)
+	t.Logf("inject block:\n%s", rend.Text)
 }

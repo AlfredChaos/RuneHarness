@@ -148,24 +148,34 @@ func TestInjectIndexTruncation(t *testing.T) {
 	if err := m.store.ApplyOps(ctx, ops, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	block, _, _, err := m.renderInject(ctx)
+	r, err := m.renderInject(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(block, "index truncated") {
+	if !strings.Contains(r.Text, "index truncated") {
 		t.Fatal("oversized index must carry truncation marker")
+	}
+	if len(r.Dropped) == 0 {
+		t.Fatal("index-truncated entries must be recorded as dropped")
 	}
 }
 
-// 常驻正文预算：总量到 MaxBodyBytes 后截断后续，单条超 4KB 先压缩。
+// L1 pinned 预算：总量到 MaxPinnedBytes（11,264）后跳过装不下的条目并记 dropped，
+// 不再 break——装不下的跳过，后面的小条目仍可注入。
 func TestInjectBodyBudget(t *testing.T) {
 	m, ctx := newTestMem(t)
-	// 5 条 user 型（AlwaysInject），每条 4000B：预算 16384 只放得下 4 条。
-	// 同批 updated_at 相同，命中哪 4 条不定——只断言块数。
+	// 5 条 user 型（AlwaysInject），每条 4000B：L1 预算 11264 只放得下 2 条。
+	// 同批 updated_at 相同，命中哪 2 条不定——只断言块数与 dropped 数。
 	_ = m.store.ApplyOps(ctx, upsertOps("big", 5, "user", strings.Repeat("x", 4000)), "s1")
-	block, _, _, _ := m.renderInject(ctx)
-	if n := strings.Count(block, "<memory name="); n != 4 {
-		t.Fatalf("body budget should fit exactly 4 blocks, got %d", n)
+	r, err := m.renderInject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(r.Text, "<memory name="); n != 2 {
+		t.Fatalf("pinned budget should fit exactly 2 blocks, got %d", n)
+	}
+	if len(r.Dropped) != 3 {
+		t.Fatalf("over-budget entries must be dropped, got %v", r.Dropped)
 	}
 }
 
@@ -175,9 +185,15 @@ func TestInjectUnknownTypeFallback(t *testing.T) {
 	_ = m.store.ApplyOps(ctx, []Op{
 		{Kind: "upsert", Name: "exotic", Type: "legacy", Descr: "d", Body: "b"},
 	}, "s1")
-	block, _, _, _ := m.renderInject(ctx)
-	if !strings.Contains(block, "[legacy] exotic") {
-		t.Fatalf("unknown-type memory should still appear in index: %q", block)
+	r, err := m.renderInject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Text, "[legacy] exotic") {
+		t.Fatalf("unknown-type memory should still appear in index: %q", r.Text)
+	}
+	if strings.Contains(r.Text, `<memory name="exotic"`) {
+		t.Fatalf("unknown-type memory must stay index-only: %q", r.Text)
 	}
 }
 
@@ -573,8 +589,9 @@ func TestToolRoundtrip(t *testing.T) {
 	if _, err := run(`{"op":"save","name":"x","type":"user","description":"d","body":"b"}`); err != nil {
 		t.Fatal(err)
 	}
-	if rep, _ := m.InjectOnce(ctxFor("t1", "/ws/proj", "s3"), "hi"); !strings.Contains(rep, "<memory-index") {
-		t.Fatal("first submit of a new session should inject index")
+	// x 是 user 型（AlwaysInject）→ 进 L1 正文，L2 索引不再重复常驻条目。
+	if rep, _ := m.InjectOnce(ctxFor("t1", "/ws/proj", "s3"), "hi"); !strings.Contains(rep, `<memory name="x"`) {
+		t.Fatalf("first submit of a new session should inject pinned body, got %q", rep)
 	}
 }
 

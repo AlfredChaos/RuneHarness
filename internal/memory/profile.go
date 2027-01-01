@@ -17,10 +17,24 @@ type DreamCfg struct {
 	BatchRows   int // 单次提取调用消化的最大行数
 }
 
-// InjectCfg 是注入渲染的配额。
+// PinnedEntry 是一条具名常驻条目（L1 pinned）：Name 是记忆名，MaxBytes>0 时
+// 单条正文不得超过该上限（例如 voice-ticks ≤1,280 B），超限跳过并记 dropped。
+type PinnedEntry struct {
+	Name     string
+	MaxBytes int
+}
+
+// InjectCfg 是分层注入的配额与名单（设计见提案 v2 §2.1）：
+// L0 必达（SOUL 显式引用的规则）+ L1 pinned（画像主条、具名常驻、其余
+// AlwaysInject 类型填充）+ L2 索引（其余条目只出 hook）。
 type InjectCfg struct {
-	MaxIndexBytes int // <memory-index> 块总字节上限
-	MaxBodyBytes  int // 常驻正文块总字节上限
+	MaxL0Bytes      int           // L0 必达正文上限（零值回落 8,192）
+	MaxPinnedBytes  int           // L1 pinned 正文上限（零值回落 11,264）
+	MaxIndexBytes   int           // L2 <memory-index> 块总字节上限（零值回落 8,192）
+	ProfileMaxBytes int           // 画像主条单条上限（零值回落 2,048），预算第一位
+	ProfileNames    []string      // 画像主条候选名（按序取第一个存在的）
+	L0              []string      // SOUL 显式引用的必达规则名
+	Pinned          []PinnedEntry // L1 具名常驻条目（按序占位）
 }
 
 // Profile 是一个画像：空间维度 + 类型辞典 + 写工具开关 + 注入配额 +
@@ -78,8 +92,10 @@ var builtin = map[string]Profile{
 			},
 		},
 		WriteTool: true,
-		Inject:    InjectCfg{MaxIndexBytes: 8192, MaxBodyBytes: 16384},
-		Dream:     DreamCfg{MinRows: 8, IntervalMin: 60, BodyBudget: 24576, BatchRows: 300},
+		Inject: InjectCfg{
+			MaxL0Bytes: 8192, MaxPinnedBytes: 11264, MaxIndexBytes: 8192,
+		},
+		Dream: DreamCfg{MinRows: 8, IntervalMin: 60, BodyBudget: 24576, BatchRows: 300},
 		Focus: "从对话里提取四类记忆：user（用户画像）、feedback（纠正与授权）、\n" +
 			"project（用户口中的目标/动机/约束）、reference（外部资源指针）。\n" +
 			"只存判断、偏好与上下文：代码内容、报错栈、文件路径细节、能从仓库\n" +
@@ -125,8 +141,24 @@ var builtin = map[string]Profile{
 			},
 		},
 		WriteTool: false,
-		Inject:    InjectCfg{MaxIndexBytes: 8192, MaxBodyBytes: 16384},
-		Dream:     DreamCfg{MinRows: 4, IntervalMin: 120, BodyBudget: 24576, BatchRows: 300},
+		Inject: InjectCfg{
+			MaxL0Bytes: 8192, MaxPinnedBytes: 11264, MaxIndexBytes: 8192,
+			ProfileMaxBytes: 2048,
+			ProfileNames:    []string{"profile", "ray-profile"},
+			// SOUL 显式委托的讲故事细则：丢了行为立刻反转，必达。
+			L0: []string{"story-rules"},
+			// L1 具名常驻：画像主条之后先占 voice-ticks 与硬边界，按序排。
+			Pinned: []PinnedEntry{
+				{Name: "voice-ticks", MaxBytes: 1280},
+				{Name: "hard-boundaries"},
+				{Name: "emotional-boundaries"},
+				{Name: "address-calling"},
+				{Name: "ai-phrase-blacklist"},
+				{Name: "story-stop-boundary"},
+				{Name: "kaomoji-usage"},
+			},
+		},
+		Dream: DreamCfg{MinRows: 4, IntervalMin: 120, BodyBudget: 24576, BatchRows: 300},
 		Focus: "从对话里提取四类记忆：persona（用户是谁）、bond（共同经历）、\n" +
 			"expression（表达方式）、boundary（边界雷区）。\n" +
 			"矛盾陈述用 supersede 表达变化（\"曾喜欢苹果，现因控糖不吃\"——变化\n" +
@@ -160,10 +192,12 @@ var builtin = map[string]Profile{
 			},
 		},
 		WriteTool: true,
-		Inject:    InjectCfg{MaxIndexBytes: 8192, MaxBodyBytes: 16384},
-		Dream:     DreamCfg{MinRows: 8, IntervalMin: 60, BodyBudget: 24576, BatchRows: 300},
-		Focus:     "提取 knowledge/preference/context 三类记忆；相对日期转绝对日期。",
-		DoNot:     []string{"密码、凭据、密钥"},
+		Inject: InjectCfg{
+			MaxL0Bytes: 8192, MaxPinnedBytes: 11264, MaxIndexBytes: 8192,
+		},
+		Dream: DreamCfg{MinRows: 8, IntervalMin: 60, BodyBudget: 24576, BatchRows: 300},
+		Focus: "提取 knowledge/preference/context 三类记忆；相对日期转绝对日期。",
+		DoNot: []string{"密码、凭据、密钥"},
 	},
 }
 
