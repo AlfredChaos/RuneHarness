@@ -176,6 +176,7 @@ func main() {
 			DBPath:  mdbPath,
 			Profile: memory.Lookup(cfg.MemoryProfile),
 			Dream:   cfg.MemoryDream,
+			Soul:    env.Soul, // 加载时校验 SOUL 引用的记忆名在 L0
 		}); err != nil {
 			slog.Warn("memory disabled", "err", err)
 			mem = nil
@@ -346,6 +347,8 @@ func main() {
 			}
 			// 记忆常驻：每轮比对 memory_log 版本，变了才用 Render 的新块
 			// 重建 system——dream 写完规则下一轮生效，位置固定在最前。
+			// 分层路由（L0 必达 / L1 pinned / L2 索引）在 memory.renderInject，
+			// 超预算条目记 dropped 并告警，不再 break 静默丢。
 			// env 跨槽位共享且 MemoryBody 因 subject 而异：重建走本地副本，
 			// 避免本槽记忆泄漏到别的 chat 的 system。
 			var mu sync.Mutex
@@ -379,7 +382,9 @@ func main() {
 				sc, _ := scope.FromContext(ctx)
 				slog.Info("memory: injected", "session", sc.SessionID,
 					"space", sc.TenantID+"/"+sc.SubjectID,
+					"l0_bytes", r.L0Bytes, "pinned_bytes", r.PinnedBytes,
 					"index_bytes", r.IndexBytes, "body_bytes", r.BodyBytes,
+					"dropped", len(r.Dropped), "missing_l0", len(r.MissingL0),
 					"version", r.Version, "reason", reason)
 				sysVer = v
 				sys = agent.Message{Role: agent.RoleSystem, Content: prompt.BuildBot(slotEnv)}
