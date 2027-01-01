@@ -55,12 +55,18 @@ type fakeLLM struct {
 	replies []string
 	errs    []error
 	inputs  []string
+	systems []string
 }
 
 func (f *fakeLLM) Chat(_ context.Context, history []agent.Message, _ []tools.Spec, _ func(agent.Partial)) (agent.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.inputs = append(f.inputs, history[len(history)-1].Content)
+	if len(history) > 0 && history[0].Role == agent.RoleSystem {
+		f.systems = append(f.systems, history[0].Content)
+	} else {
+		f.systems = append(f.systems, "")
+	}
 	n := len(f.inputs) - 1
 	if n < len(f.errs) && f.errs[n] != nil {
 		return agent.Response{}, f.errs[n]

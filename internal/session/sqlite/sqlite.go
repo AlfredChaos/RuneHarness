@@ -22,7 +22,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 5
+const schemaVersion = 6
 
 // maxForkDepth 限制 fork 链与祖先 blob 查找的层数，防止脏数据成环。
 const maxForkDepth = 8
@@ -217,6 +217,36 @@ func (s *Store) migrate() error {
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_notifications_tenant
 				ON notifications(tenant_id, acked_at, id)`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if v < 6 {
+		// v6：压缩失败留痕——保留失败类别、错误原文、发送形态与原始响应，
+		// 压缩失败可回放排查（#13）。
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS compact_failures (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				session_id TEXT NOT NULL REFERENCES sessions(id),
+				reason TEXT NOT NULL DEFAULT '',
+				class TEXT NOT NULL DEFAULT '',
+				error TEXT NOT NULL DEFAULT '',
+				payload_json TEXT NOT NULL DEFAULT '',
+				response TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_compact_failures_session
+				ON compact_failures(session_id)`,
 		} {
 			if _, err := tx.Exec(q); err != nil {
 				return err
@@ -586,6 +616,48 @@ func (s *Store) LogRequest(ctx context.Context, r agent.RequestLog) error {
 		(SELECT COALESCE(MAX(id), 0) FROM blobs WHERE session_id = ?), ?, ?, ?, ?)`,
 		sc.SessionID, sc.SessionID, sc.SessionID, r.ViewHash, r.Payload, r.Error, time.Now().UnixMilli())
 	return err
+}
+
+// LogCompactFailure 写一条压缩失败现场。
+func (s *Store) LogCompactFailure(ctx context.Context, f session.CompactFailure) error {
+	sc, err := s.sessionScope(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO compact_failures
+		(session_id, reason, class, error, payload_json, response, created_at)
+		VALUES (?,?,?,?,?,?,?)`,
+		sc.SessionID, f.Reason, f.Class, f.Error, f.Payload, f.Response, time.Now().UnixMilli())
+	return err
+}
+
+// LoadCompactFailures 按 id 升序返回会话的压缩失败记录。
+func (s *Store) LoadCompactFailures(ctx context.Context, sessionID string) ([]session.CompactFailure, error) {
+	sc, err := scope.FromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkTenant(ctx, sc, sessionID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, reason, class, error, payload_json, response, created_at
+		FROM compact_failures WHERE session_id = ? ORDER BY id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []session.CompactFailure
+	for rows.Next() {
+		var f session.CompactFailure
+		var created int64
+		if err := rows.Scan(&f.ID, &f.Reason, &f.Class, &f.Error, &f.Payload,
+			&f.Response, &created); err != nil {
+			return nil, err
+		}
+		f.CreatedAt = time.UnixMilli(created).UTC()
+		out = append(out, f)
+	}
+	return out, rows.Err()
 }
 
 // LoadRequests 按 id 升序返回会话的请求留痕。

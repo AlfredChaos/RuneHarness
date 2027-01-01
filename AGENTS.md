@@ -42,11 +42,15 @@ go test . ./internal/...
 - 三个入口共用 `Compactor.Compact`：模型 `compact` 工具（loop 按名特判，
   不执行 Run）、TUI `/compact`（manual，熔断时仍可试探）、reactive
   （端点报 ErrContextLength 后压缩一次重试一次）。
-- 卸载是写侧行为：工具结果回填时 >50K 落 blob 换 `blob://<ref>` 索引；
-  压缩时中段结果全部落 blob（过期结果与大参数先行）。`read_file` 用
-  `blob://` 读回，`blob://` 只能读当前会话及其祖先的 blob。
-- 摘要为滚动增量（旧摘要 + 新中段事件），失败三类（调用错/缺 SUMMARY 段/
-  压缩无效）计入 `session_state` 的熔断计数，连续 3 次熔断；日志在
+- 源头第 0 档：单条工具结果 >8KB 回填时落 blob 换头尾各 1,500 字符 +
+  `blob://<ref>` 指针；参数 >2K 在 assistant 落库前同样落 blob；含 NUL /
+  非法 UTF-8 的工具输出被拒，`read_file` 直接拒 `.db` 与二进制文件（文案
+  指向 `memory read`）。压缩时中段结果全部落 blob（过期结果与大参数先行）。
+  `read_file` 用 `blob://` 读回，`blob://` 只能读当前会话及其祖先的 blob。
+- 摘要为滚动增量（旧摘要 + 新中段事件），`parseSummary` 接受 `# SUMMARY`
+  等标题变体、解析失败重试一次；失败三类（调用错/缺 SUMMARY 段/压缩无效）
+  计入 `session_state` 的熔断计数，连续 3 次熔断，失败现场（发送形态、
+  原始响应、错误原文）落 `compact_failures` 表；日志在
   `~/.rune/rune.log`（TUI 占终端，不写 stderr）。
 - 子代理共享同一压缩器：Subagent 模式把任务消息钉入首部、提醒换成
   "收尾"文案、normal 型 spawn 前对继承快照先卸载；子会话以 `kind='fork'`

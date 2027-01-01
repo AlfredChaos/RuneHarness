@@ -307,6 +307,9 @@ func (f *fakeStore) AppendBlob(_ context.Context, ref, content string) error {
 func (f *fakeStore) GetState(context.Context) (json.RawMessage, error)  { return nil, nil }
 func (f *fakeStore) PutState(context.Context, json.RawMessage) error    { return nil }
 func (f *fakeStore) LogRequest(context.Context, agent.RequestLog) error { return nil }
+func (f *fakeStore) LogCompactFailure(context.Context, session.CompactFailure) error {
+	return nil
+}
 
 // wired 建一个带 Store 与压缩配置的 task 工具（D11：Store 必填）。
 func wired(llm agent.LLM, base []tools.Tool, prompt string, nest bool, store *fakeStore) *Tool {

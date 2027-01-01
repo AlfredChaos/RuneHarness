@@ -20,6 +20,21 @@ var (
 	errNothingToShrink = fmt.Errorf("%w: middle segment is empty", errIneffective)
 )
 
+// summaryTrace 是一次摘要失败现场的发送形态与原始响应，随失败记录落库供回放。
+type summaryTrace struct {
+	Payload  string
+	Response string
+}
+
+// summaryError 给摘要失败附带现场；Unwrap 保持 errors.Is 对三类失败可判。
+type summaryError struct {
+	err   error
+	trace summaryTrace
+}
+
+func (e *summaryError) Error() string { return e.err.Error() }
+func (e *summaryError) Unwrap() error { return e.err }
+
 // 渲染摘要输入时单条内容的上限：工具结果只给预览，摘要不需要全文。
 const (
 	renderToolChars  = 2_000
@@ -48,22 +63,36 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 	started := time.Now()
 	var chunks int
 	text := oldSummary
+	var last summaryTrace
 	for _, chunk := range c.splitEvents(events) {
 		input, err := c.renderInput(text, chunk)
 		if err != nil {
+			return nil, &summaryError{err: err}
+		}
+		system := c.systemPrompt(extra)
+		raw, err := c.callSummary(ctx, system, input)
+		if err != nil {
 			return nil, err
 		}
-		resp, err := c.llm.Chat(ctx, []agent.Message{
-			{Role: agent.RoleSystem, Content: c.systemPrompt(extra)},
-			{Role: agent.RoleUser, Content: input},
-		}, nil, nil)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errSummaryCall, err)
-		}
-		s, ok := parseSummary(resp.Message.Content)
+		s, ok := parseSummary(raw)
+		attempt := summaryTrace{Payload: requestPayload(system, input), Response: raw}
 		if !ok {
-			return nil, errUnparsable
+			// 解析失败重试一次：明确要求字面 SUMMARY: 标题，多次失败不再重试。
+			retrySystem := system + "\n- Your previous reply had no parsable SUMMARY section. " +
+				`Output a line starting with "SUMMARY:" followed by the updated summary.`
+			raw, err = c.callSummary(ctx, retrySystem, input)
+			if err != nil {
+				return nil, err
+			}
+			attempt = summaryTrace{Payload: requestPayload(retrySystem, input), Response: raw}
+			if s, ok = parseSummary(raw); !ok {
+				return nil, &summaryError{
+					err:   fmt.Errorf("%w: reply has no parsable SUMMARY section", errUnparsable),
+					trace: attempt,
+				}
+			}
 		}
+		last = attempt
 		text = s
 		chunks++
 	}
@@ -84,7 +113,10 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 	}
 	pre, post := Estimate(view, c.cfg.Overhead), Estimate(next, c.cfg.Overhead)
 	if post >= c.cfg.CompactLine() {
-		return nil, fmt.Errorf("%w: %d tokens after compaction, line is %d", errIneffective, post, c.cfg.CompactLine())
+		return nil, &summaryError{
+			err:   fmt.Errorf("%w: %d tokens after compaction, line is %d", errIneffective, post, c.cfg.CompactLine()),
+			trace: last,
+		}
 	}
 	midTok := Rough(events)
 	tailTok := Rough(pick(view, seg.tail))
@@ -119,6 +151,30 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 	return next, nil
 }
 
+// callSummary 发起一次摘要调用；失败时把发送形态随错误带回，供失败留痕。
+func (c *Compactor) callSummary(ctx context.Context, system, input string) (string, error) {
+	msgs := []agent.Message{
+		{Role: agent.RoleSystem, Content: system},
+		{Role: agent.RoleUser, Content: input},
+	}
+	resp, err := c.llm.Chat(ctx, msgs, nil, nil)
+	if err != nil {
+		return "", &summaryError{
+			err:   fmt.Errorf("%w: %w", errSummaryCall, err),
+			trace: summaryTrace{Payload: agent.ViewPayload(msgs)},
+		}
+	}
+	return resp.Message.Content, nil
+}
+
+// requestPayload 渲染摘要请求的完整发送形态（system + user）。
+func requestPayload(system, input string) string {
+	return agent.ViewPayload([]agent.Message{
+		{Role: agent.RoleSystem, Content: system},
+		{Role: agent.RoleUser, Content: input},
+	})
+}
+
 // inputLimit 是摘要调用输入的 token 上限：窗口扣掉摘要输出预留、system 提示与余量。
 func (c *Compactor) inputLimit() int {
 	return c.cfg.Window - reserveSummary - TextTokens(c.systemPrompt("")) - 1_000
@@ -151,7 +207,7 @@ func (c *Compactor) renderInput(oldSummary string, events []agent.Message) (stri
 }
 
 // splitEvents 把中段事件按输入预算切成有序块：每块连同 EXISTING SUMMARY
-//（按 summaryBudget 预留）渲染后不超过 inputLimit。单条超限事件独占一块，
+// （按 summaryBudget 预留）渲染后不超过 inputLimit。单条超限事件独占一块，
 // 由 renderInput 的兜底裁剪处理。
 func (c *Compactor) splitEvents(events []agent.Message) [][]agent.Message {
 	// 事件按摘要格式渲染后的 token 合计加上 EXISTING SUMMARY 段的开销。
@@ -243,14 +299,56 @@ func clip(s string, n int) string {
 	return cutRunes(s, n/2) + "\n…[clipped]…\n" + cutRunesFromEnd(s, n/2)
 }
 
-// parseSummary 取 "SUMMARY:" 之后的正文；缺段或为空时 ok 为 false。
+// parseSummary 提取摘要正文：接受 SUMMARY: 的常见格式变体（# SUMMARY 缺冒号、
+// ## 标题、**SUMMARY:**、全角冒号、大小写差异）；都没有时回落到行内
+// "SUMMARY:" 的旧口径。缺段或为空时 ok 为 false。
 func parseSummary(out string) (string, bool) {
-	i := strings.Index(out, "SUMMARY:")
-	if i < 0 {
+	lines := strings.Split(out, "\n")
+	matched := false
+	for i, line := range lines {
+		rest, ok := summaryHeading(line)
+		if !ok {
+			continue
+		}
+		matched = true
+		var parts []string
+		if rest != "" {
+			parts = append(parts, rest)
+		}
+		if i+1 < len(lines) {
+			parts = append(parts, strings.Join(lines[i+1:], "\n"))
+		}
+		if text := strings.TrimSpace(strings.Join(parts, "\n")); text != "" {
+			return text, true
+		}
+	}
+	if !matched {
+		if i := strings.Index(out, "SUMMARY:"); i >= 0 {
+			text := strings.TrimSpace(out[i+len("SUMMARY:"):])
+			return text, text != ""
+		}
+	}
+	return "", false
+}
+
+// summaryHeading 判断一行是否是 SUMMARY 标题行，返回标题后同行正文。
+func summaryHeading(line string) (string, bool) {
+	s := strings.TrimLeft(strings.TrimSpace(line), "#> \t")
+	s = strings.TrimLeft(s, "*_ \t")
+	if len(s) < len("summary") || !strings.EqualFold(s[:len("summary")], "summary") {
 		return "", false
 	}
-	text := strings.TrimSpace(out[i+len("SUMMARY:"):])
-	return text, text != ""
+	rest := strings.TrimLeft(s[len("summary"):], "*_ \t")
+	switch {
+	case strings.HasPrefix(rest, ":"):
+		return strings.Trim(rest[1:], "*_ \t"), true
+	case strings.HasPrefix(rest, "："):
+		return strings.Trim(strings.TrimPrefix(rest, "："), "*_ \t"), true
+	case strings.Trim(rest, "*_ \t") == "":
+		return "", true
+	default:
+		return "", false
+	}
 }
 
 // maxID 返回视图中最大的行 id。

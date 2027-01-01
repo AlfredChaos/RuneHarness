@@ -155,6 +155,7 @@ func purgeSessionTree(ctx context.Context, tx *sql.Tx, tenant, sessionID string)
 			`DELETE FROM blobs WHERE session_id = ?`,
 			`DELETE FROM session_state WHERE session_id = ?`,
 			`DELETE FROM requests WHERE session_id = ?`,
+			`DELETE FROM compact_failures WHERE session_id = ?`,
 			`DELETE FROM session_leases WHERE session_id = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, id); err != nil {

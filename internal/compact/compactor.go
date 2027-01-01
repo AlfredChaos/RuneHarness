@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"runeharness/internal/agent"
+	"runeharness/internal/session"
 )
 
 // Store 是压缩器需要的存储面，session.Store 结构满足。目标会话取自 ctx 的 scope。
@@ -15,6 +16,7 @@ type Store interface {
 	AppendBlob(ctx context.Context, ref, content string) error
 	GetState(ctx context.Context) (json.RawMessage, error)
 	PutState(ctx context.Context, state json.RawMessage) error
+	LogCompactFailure(ctx context.Context, f session.CompactFailure) error
 }
 
 // 四段预留（plan §4.4）：从窗口顶部往下依次扣出。

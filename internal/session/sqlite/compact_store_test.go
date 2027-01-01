@@ -93,6 +93,32 @@ func TestStateRoundtrip(t *testing.T) {
 	}
 }
 
+// 压缩失败留痕：发送形态、原始响应、错误原文与类别完整 roundtrip；越租户读被拒。
+func TestCompactFailureRoundtrip(t *testing.T) {
+	s := open(t)
+	ssn := mustCreate(t, s, "t1", session.Meta{})
+	ctx := ctxFor("t1", ssn.ID)
+	want := session.CompactFailure{
+		Reason: "auto", Class: "summary_unparsable", Error: "summary_unparsable: bad",
+		Payload: `[{"role":"user"}]`, Response: "# SUMMARY\nraw reply",
+	}
+	if err := s.LogCompactFailure(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadCompactFailures(ctx, ssn.ID)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("failures = %+v, %v", got, err)
+	}
+	f := got[0]
+	if f.ID == 0 || f.Reason != want.Reason || f.Class != want.Class || f.Error != want.Error ||
+		f.Payload != want.Payload || f.Response != want.Response || f.CreatedAt.IsZero() {
+		t.Fatalf("failure = %+v", f)
+	}
+	if _, err := s.LoadCompactFailures(ctxFor("t2", ssn.ID), ssn.ID); !errors.Is(err, ErrCrossTenant) {
+		t.Fatalf("cross-tenant load: err = %v, want ErrCrossTenant", err)
+	}
+}
+
 // 请求留痕：消息与 blob 水印都取写入时刻本会话的最大行 id（含控制行——
 // 发送形态由消息行和压缩控制行共同决定）。
 func TestLogRequest(t *testing.T) {

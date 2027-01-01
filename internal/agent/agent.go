@@ -84,11 +84,15 @@ type Recorder interface {
 	Append(ctx context.Context, msg Message) (int64, error)
 }
 
-// Compactor 是上下文压缩能力，由 internal/compact 实现。三个方法对应
-// loop 的三个挂点；返回的 history 未变化时原样返回。
+// Compactor 是上下文压缩能力，由 internal/compact 实现。方法对应 loop 的
+// 挂点；返回的 history 未变化时原样返回。
 type Compactor interface {
-	// Backfill 在一批工具结果追加进 history 前规范化：空结果写固定标记、
-	// 超限结果落 blob 换指针。calls 与 results 一一对应。
+	// OffloadArgs 在 assistant 消息追加进 history 前处理超长参数（第 0 档）：
+	// 超过 2K 的字符串参数落 blob 换索引；返回的 calls 用于落库与后续发送
+	// 形态，执行工具仍用原始参数。无变化时原样返回。
+	OffloadArgs(ctx context.Context, calls []ToolCall) ([]ToolCall, error)
+	// Backfill 在一批工具结果追加进 history 前规范化：二进制结果拒绝、空结果
+	// 写固定标记、超限结果落 blob 换指针。calls 与 results 一一对应。
 	Backfill(ctx context.Context, calls []ToolCall, results []Message) ([]Message, error)
 	// Maintain 在每次 Chat 前调用：按阈值卸载、摘要；用量超过阻断线且
 	// 无法压缩时返回 ErrContextFull。
@@ -251,6 +255,16 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			return nil, err
 		}
 		msg := resp.Message
+		// 本批执行用原始参数（截断后的索引参数不可执行）；落库与后续发送形态
+		// 用源头截断后的参数。
+		execCalls := msg.ToolCalls
+		if a.Compactor != nil && len(msg.ToolCalls) > 0 {
+			shrunk, err := a.Compactor.OffloadArgs(context.WithoutCancel(ctx), msg.ToolCalls)
+			if err != nil {
+				return history, err
+			}
+			msg.ToolCalls = shrunk
+		}
 		if err := a.push(ctx, &history, msg); err != nil {
 			return history, err
 		}
@@ -296,11 +310,11 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 		calls := make([]ToolCall, 0, len(msg.ToolCalls))
 		var compactCall *ToolCall // 本批第一个 compact 调用：结果在压缩后定稿（plan §4.7）
 		interrupted := false
-		for i, tc := range msg.ToolCalls {
+		for i, tc := range execCalls {
 			if err := ctx.Err(); err != nil {
 				// 中断：给本批未执行的调用补占位结果，transcript 保持
 				// "每个 tool_call 都有结果"的完整形态，调用方可续跑。
-				for _, rest := range msg.ToolCalls[i:] {
+				for _, rest := range execCalls[i:] {
 					calls = append(calls, rest)
 					results = append(results, Message{
 						Role:       RoleTool,
@@ -319,7 +333,7 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			}
 			if tc.Name == CompactToolName && a.Compactor != nil {
 				if compactCall == nil {
-					compactCall = &msg.ToolCalls[i]
+					compactCall = &execCalls[i]
 					continue
 				}
 				result, isErr = "error: compact already requested in this batch", true
@@ -333,7 +347,7 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			if reason := a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
 				Call:  tc,
 				Index: i,
-				Batch: msg.ToolCalls,
+				Batch: execCalls,
 			}); reason != "" {
 				result, isErr = reason, true
 				if a.OnToolResult != nil {
