@@ -559,7 +559,7 @@ func TestToolRoundtrip(t *testing.T) {
 	if out, _ := run(`{"op":"history","name":"user-prefs"}`); !strings.Contains(out, "upsert") {
 		t.Fatalf("history: %q", out)
 	}
-	if out, _ := run(`{"op":"forget","name":"user-prefs","reason":"done"}`); out != "forgotten: user-prefs" {
+	if out, _ := run(`{"op":"forget","name":"user-prefs","reason":"done"}`); !strings.Contains(out, "invalidated: user-prefs") {
 		t.Fatalf("forget: %q", out)
 	}
 	// 软失败：不存在的记忆不报错，返回可读提示

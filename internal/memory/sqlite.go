@@ -15,7 +15,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 2
+const schemaVersion = 3
 
 // ErrNotFound 表示目标记忆不存在。
 var ErrNotFound = errors.New("memory: not found")
@@ -111,6 +111,18 @@ func (s *store) migrate() error {
 			return err
 		}
 	}
+	if v < 3 {
+		// v3：软失效（invalidate-not-delete）。forget 只置 invalid_at，行保留，
+		// memory_log 落 op='invalidate'，history 可见、dream 不再看到。
+		for _, q := range []string{
+			`ALTER TABLE memories ADD COLUMN invalid_at INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE memories ADD COLUMN invalidated_reason TEXT NOT NULL DEFAULT ''`,
+		} {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return err
 	}
@@ -134,7 +146,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), updated_at FROM memories
-		 WHERE tenant_id=? AND space=? ORDER BY updated_at DESC`, t, sp)
+		 WHERE tenant_id=? AND space=? AND invalid_at=0 ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
 		return nil, err
 	}
@@ -152,19 +164,22 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	return out, rows.Err()
 }
 
-const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at`
+const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason`
 
 func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 	var r Row
 	var ents, rels string
-	var cAt, uAt int64
+	var cAt, uAt, invAt int64
 	if err := sc.Scan(&r.Name, &r.Type, &r.Descr, &r.Body, &ents, &rels,
-		&r.SourceSess, &cAt, &uAt); err != nil {
+		&r.SourceSess, &cAt, &uAt, &invAt, &r.InvalidReason); err != nil {
 		return Row{}, err
 	}
 	_ = json.Unmarshal([]byte(ents), &r.Entities)
 	_ = json.Unmarshal([]byte(rels), &r.Related)
 	r.CreatedAt, r.UpdatedAt = time.Unix(cAt, 0), time.Unix(uAt, 0)
+	if invAt > 0 {
+		r.InvalidAt = time.Unix(invAt, 0)
+	}
 	return r, nil
 }
 
@@ -187,7 +202,7 @@ func (s *store) BodiesOf(ctx context.Context, types []string) ([]Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT ` + rowCols + ` FROM memories WHERE tenant_id=? AND space=?`
+	q := `SELECT ` + rowCols + ` FROM memories WHERE tenant_id=? AND space=? AND invalid_at=0`
 	args := []any{t, sp}
 	if len(types) > 0 {
 		q += ` AND type IN (` + strings.TrimSuffix(strings.Repeat("?,", len(types)), ",") + `)`
@@ -222,7 +237,7 @@ func (s *store) About(ctx context.Context, entity string) ([]Row, error) {
 	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(entity)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+rowCols+` FROM memories
-		 WHERE tenant_id=? AND space=? AND entities LIKE ? ESCAPE '\'
+		 WHERE tenant_id=? AND space=? AND invalid_at=0 AND entities LIKE ? ESCAPE '\'
 		 ORDER BY updated_at DESC`,
 		t, sp, `%"`+esc+`"%`)
 	if err != nil {
@@ -277,7 +292,7 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 		}
 		op.Name = name
 		switch op.Kind {
-		case "upsert", "supersede":
+		case "upsert", "supersede", "update":
 			old := oldBody(name)
 			ents, _ := json.Marshal(op.Entities)
 			rels, _ := json.Marshal(op.Related)
@@ -289,11 +304,28 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				 ON CONFLICT(tenant_id, space, name) DO UPDATE SET
 				  type=excluded.type, descr=excluded.descr, body=excluded.body,
 				  entities=excluded.entities, related=excluded.related,
-				  source_sess=excluded.source_sess, updated_at=excluded.updated_at`,
+				  source_sess=excluded.source_sess, updated_at=excluded.updated_at,
+				  invalid_at=0, invalidated_reason=''`,
 				t, sp, name, op.Type, op.Descr, op.Body,
 				string(ents), string(rels), sess, now, now); err != nil {
 				return err
 			}
+			if err := logIt(op, old); err != nil {
+				return err
+			}
+		case "invalidate":
+			old := oldBody(name)
+			res, err := tx.ExecContext(ctx,
+				`UPDATE memories SET invalid_at=?, invalidated_reason=?, updated_at=?
+				 WHERE tenant_id=? AND space=? AND name=? AND invalid_at=0`,
+				now, op.Reason, now, t, sp, name)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return fmt.Errorf("memory: invalidate %q: %w", name, ErrNotFound)
+			}
+			op.Body = ""
 			if err := logIt(op, old); err != nil {
 				return err
 			}
@@ -348,14 +380,14 @@ func (s *store) RecentDeletes(ctx context.Context, limit int) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	// 删除后又重建的名字不算 tombstone——活记忆不进清单。
+	// 删除/失效后又重建的名字不算 tombstone——活记忆不进清单。
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT name FROM (
 		   SELECT name, MAX(id) AS last_id FROM memory_log
-		   WHERE tenant_id=? AND space=? AND op IN ('delete','merge-into')
+		   WHERE tenant_id=? AND space=? AND op IN ('delete','merge-into','invalidate')
 		   GROUP BY name
 		 ) WHERE name NOT IN (
-		   SELECT name FROM memories WHERE tenant_id=? AND space=?
+		   SELECT name FROM memories WHERE tenant_id=? AND space=? AND invalid_at=0
 		 ) ORDER BY last_id DESC LIMIT ?`, t, sp, t, sp, limit)
 	if err != nil {
 		return nil, err
@@ -407,7 +439,7 @@ func (s *store) Count(ctx context.Context) (int, error) {
 	}
 	var n int
 	err = s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM memories WHERE tenant_id=? AND space=?`, t, sp).Scan(&n)
+		`SELECT COUNT(*) FROM memories WHERE tenant_id=? AND space=? AND invalid_at=0`, t, sp).Scan(&n)
 	return n, err
 }
 
@@ -494,6 +526,13 @@ func (s *store) Revert(ctx context.Context, name string, logID int64) error {
 		}
 		target.Name = name
 		target.At = time.Unix(at, 0)
+		if target.Op == "invalidate" {
+			// 回到 invalidate 之后的态：保持软失效，不物理删除。
+			return s.ApplyOps(ctx, []Op{{
+				Kind: "invalidate", Name: name,
+				Reason: fmt.Sprintf("revert to log #%d (invalidated)", target.ID),
+			}}, "revert")
+		}
 	} else {
 		// 最近一次变更的 old_body 即回退目标
 		row := s.db.QueryRowContext(ctx,

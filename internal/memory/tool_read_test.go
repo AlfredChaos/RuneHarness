@@ -249,16 +249,17 @@ func TestMemoryGuideReadInstructions(t *testing.T) {
 	}
 	defer companion.Close()
 	guide := companion.SystemGuide()
-	for _, want := range []string{"op=read", "name=<索引里的名字>", "以索引为准", "不要猜"} {
+	for _, want := range []string{"op=read", "name=<索引里的名字>", "以索引为准", "不要猜",
+		"op=propose", "记下了", "confirm=true", "op=forget"} {
 		if !strings.Contains(guide, want) {
 			t.Fatalf("guide missing %q:\n%s", want, guide)
 		}
 	}
-	if strings.Contains(guide, "你不需要也不能手动写") {
+	if strings.Contains(guide, "你不需要也不能手动写") || strings.Contains(guide, "写入不通过对话工具") {
 		t.Fatalf("guide must drop the old prohibition:\n%s", guide)
 	}
 	if strings.Contains(guide, "op=save") {
-		t.Fatalf("read-only profile guide must not mention write ops:\n%s", guide)
+		t.Fatalf("chat profile guide must not mention save:\n%s", guide)
 	}
 
 	coding, err := New(nil, nil, Config{DBPath: ":memory:", Profile: Lookup("coding")})
@@ -269,11 +270,13 @@ func TestMemoryGuideReadInstructions(t *testing.T) {
 	if !strings.Contains(coding.SystemGuide(), "op=save") {
 		t.Fatalf("write-capable profile guide should mention save:\n%s", coding.SystemGuide())
 	}
-	ro := coding.ReadOnlyGuide()
-	if strings.Contains(ro, "op=save") || strings.Contains(ro, "你不需要也不能手动写") {
-		t.Fatalf("bot read-only guide leaked write ops or old prohibition:\n%s", ro)
+	chat := coding.ChatGuide()
+	if strings.Contains(chat, "op=save") || strings.Contains(chat, "你不需要也不能手动写") {
+		t.Fatalf("chat guide leaked write ops or old prohibition:\n%s", chat)
 	}
-	if !strings.Contains(ro, "op=read") {
-		t.Fatalf("bot read-only guide missing read hint:\n%s", ro)
+	for _, want := range []string{"op=read", "op=propose", "confirm=true"} {
+		if !strings.Contains(chat, want) {
+			t.Fatalf("chat guide missing %q:\n%s", want, chat)
+		}
 	}
 }
