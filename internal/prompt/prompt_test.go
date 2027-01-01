@@ -36,6 +36,18 @@ func TestBuildOmitsEmptySkills(t *testing.T) {
 	}
 }
 
+// 时间权威源说明同时进入 coding 与 bot 的 system（issue #16）。
+func TestBuildCarriesTimeRule(t *testing.T) {
+	for name, out := range map[string]string{
+		"build": Build(Env{Tools: []tools.Spec{{Name: "t"}}, Workspace: "/repo"}),
+		"bot":   BuildBot(Env{Soul: "人格"}),
+	} {
+		if !strings.Contains(out, TimeRule) {
+			t.Fatalf("%s prompt missing time rule: %q", name, out)
+		}
+	}
+}
+
 // bot prompt：人设即身份（不背 Identity 段），MemoryBody 进入 ## 记忆 段。
 func TestBuildBotCarriesMemoryBody(t *testing.T) {
 	out := BuildBot(Env{

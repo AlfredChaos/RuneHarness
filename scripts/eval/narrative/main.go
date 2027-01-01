@@ -46,6 +46,7 @@ import (
 	"runeharness/internal/agent"
 	"runeharness/internal/bgtask"
 	"runeharness/internal/compact"
+	timecfg "runeharness/internal/config"
 	"runeharness/internal/cron"
 	"runeharness/internal/llm"
 	"runeharness/internal/memory"
@@ -400,40 +401,64 @@ func loadView(path, session string, upto int64) ([]agent.Message, error) {
 }
 
 // runtimeDecorate copies cmd/runebot runtimeDecorate with a fixed clock, so the
-// rebuilt request carries the same <runtime-context> shape as production.
+// rebuilt request carries the same dated history and <runtime-context> shape
+// as production (issue #16).
 func runtimeDecorate(view []agent.Message, now time.Time) []agent.Message {
-	last := -1
+	out := append([]agent.Message(nil), view...)
+	loc := timecfg.Location()
+	prevDay := ""
+	for i := range out {
+		m := &out[i]
+		if m.Role != agent.RoleUser || m.Kind == agent.KindSummary || m.CreatedAt <= 0 {
+			continue
+		}
+		t := time.UnixMilli(m.CreatedAt).In(loc)
+		day := t.Format("01-02")
+		prefix := ""
+		if prevDay != "" && day != prevDay {
+			prefix = "——— " + day + " ———\n"
+		}
+		m.Content = prefix + "[" + t.Format("01-02 15:04") + "] " + m.Content
+		prevDay = day
+	}
+	trigger := -1
 	for i := len(view) - 1; i >= 0; i-- {
-		if view[i].Role == agent.RoleUser && view[i].Kind == agent.KindMessage {
-			last = i
+		if view[i].Role == agent.RoleUser && view[i].Kind != agent.KindSummary {
+			trigger = i
 			break
 		}
 	}
-	out := append([]agent.Message(nil), view...)
-	if last < 0 {
-		return out
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n\n<runtime-context>当前时间 %s", now.In(shanghai()).Format("2006-01-02 15:04 (MST)"))
-	for i := last - 1; i >= 0; i-- {
-		m := out[i]
+	var gap time.Duration
+	for i := trigger - 1; i >= 0; i-- {
+		m := view[i]
 		if m.Role == agent.RoleUser && m.Kind == agent.KindMessage && m.CreatedAt > 0 {
-			if gap := now.Sub(time.UnixMilli(m.CreatedAt)); gap > 0 {
-				fmt.Fprintf(&b, "；距上一条消息 %s", formatGap(gap))
+			if d := now.Sub(time.UnixMilli(m.CreatedAt)); d > 0 {
+				gap = d
 			}
 			break
 		}
 	}
-	b.WriteString("</runtime-context>")
-	out[last].Content += b.String()
-	return out
-}
-
-func shanghai() *time.Location {
-	if l, err := time.LoadLocation("Asia/Shanghai"); err == nil {
-		return l
+	var b strings.Builder
+	cur := now.In(loc)
+	weekdays := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	fmt.Fprintf(&b, "<runtime-context>当前时间 %s %s（%s）",
+		cur.Format("2006-01-02 15:04"), weekdays[cur.Weekday()], timecfg.Timezone())
+	if gap > 0 {
+		fmt.Fprintf(&b, "；距上一条消息 %s", formatGap(gap))
 	}
-	return time.FixedZone("CST", 8*3600)
+	b.WriteString("</runtime-context>")
+	block := agent.Message{Role: agent.RoleUser, Kind: agent.KindInject, Content: b.String()}
+	at := len(out)
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role == agent.RoleUser && out[i].Kind != agent.KindSummary {
+			at = i
+			break
+		}
+	}
+	out = append(out, agent.Message{})
+	copy(out[at+1:], out[at:])
+	out[at] = block
+	return out
 }
 
 func formatGap(d time.Duration) string {

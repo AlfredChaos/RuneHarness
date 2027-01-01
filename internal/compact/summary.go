@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"runeharness/internal/agent"
+	"runeharness/internal/config"
 	"runeharness/internal/session"
 )
 
@@ -199,26 +200,32 @@ func clipToTokens(s string, budget int) string {
 }
 
 func renderEvent(b *strings.Builder, m agent.Message, toolChars int) {
+	// 事件头带 [MM-DD HH:MM]：CompanionPrompt 要求摘要写绝对日期，时间只能
+	// 取自源消息的落库时刻；CreatedAt 缺省（未落库的合成消息）时不带前缀。
+	stamp := ""
+	if m.CreatedAt > 0 {
+		stamp = "[" + time.UnixMilli(m.CreatedAt).In(config.Location()).Format("01-02 15:04") + "] "
+	}
 	switch m.Role {
 	case agent.RoleUser:
 		label := "user"
 		if m.Kind == agent.KindInject {
 			label = "harness notice"
 		}
-		fmt.Fprintf(b, "[%s]\n%s\n", label, m.Content)
+		fmt.Fprintf(b, "%s[%s]\n%s\n", stamp, label, m.Content)
 	case agent.RoleAssistant:
 		if m.Content != "" {
-			fmt.Fprintf(b, "[assistant]\n%s\n", m.Content)
+			fmt.Fprintf(b, "%s[assistant]\n%s\n", stamp, m.Content)
 		}
 		for _, tc := range m.ToolCalls {
-			fmt.Fprintf(b, "[tool call %s %s] %s\n", tc.Name, tc.ID, clip(string(tc.Arguments), renderArgsChars))
+			fmt.Fprintf(b, "%s[tool call %s %s] %s\n", stamp, tc.Name, tc.ID, clip(string(tc.Arguments), renderArgsChars))
 		}
 	case agent.RoleTool:
 		label := "tool result " + m.ToolCallID
 		if m.IsError {
 			label += " (error)"
 		}
-		fmt.Fprintf(b, "[%s]\n%s\n", label, clip(m.Content, toolChars))
+		fmt.Fprintf(b, "%s[%s]\n%s\n", stamp, label, clip(m.Content, toolChars))
 	}
 	// 附件分片进摘要的形态按 kind 区分：image 只留占位（base64 绝不进摘要
 	// 提示词），document 留裁剪后的文字摘录——否则 PDF 一问就被折叠成
@@ -228,7 +235,7 @@ func renderEvent(b *strings.Builder, m agent.Message, toolChars int) {
 		if name == "" {
 			name = p.MediaType
 		}
-		fmt.Fprintf(b, "[%s: %s]\n", p.Kind, name)
+		fmt.Fprintf(b, "%s[%s: %s]\n", stamp, p.Kind, name)
 		if p.Kind == agent.PartDocument && p.Text != "" {
 			fmt.Fprintf(b, "%s\n", clip(p.Text, toolChars))
 		}
