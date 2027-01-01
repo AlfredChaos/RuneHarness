@@ -1,10 +1,14 @@
 package main
 
 import (
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"runeharness/internal/cron"
 	"runeharness/internal/memory"
+	"runeharness/internal/tools"
 )
 
 // 生产 bot 注册的记忆工具只有只读 op；companion 画像也不影响只读面。
@@ -38,6 +42,44 @@ func TestMemoryToolIsReadOnlyInBot(t *testing.T) {
 	for _, forbidden := range []string{"save", "forget", "revert"} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("bot memory tool must not expose %q: %v", forbidden, ops)
+		}
+	}
+}
+
+func toolSpecNames(ts []tools.Tool) []string {
+	out := make([]string, len(ts))
+	for i, t := range ts {
+		out[i] = t.Spec().Name
+	}
+	return out
+}
+
+// bot 工具面只保留 memory（只读）/ cron 三件套 / get_current_time；
+// run_command 等运维工具不得出现（issue #14）。
+func TestBotToolFaceNarrowed(t *testing.T) {
+	if got := toolSpecNames(botTools(nil, nil)); !slices.Equal(got, []string{"get_current_time"}) {
+		t.Fatalf("bare bot tools = %v, want [get_current_time]", got)
+	}
+
+	mem, err := memory.New(nil, nil, memory.Config{
+		DBPath: ":memory:", Profile: memory.Lookup("companion"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	cstore := cron.Open(filepath.Join(t.TempDir(), "cron_tasks.json"))
+	got := toolSpecNames(botTools(mem, cstore))
+	want := []string{"get_current_time", "cron_create", "cron_list", "cron_delete", "memory"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("bot tools = %v, want %v", got, want)
+	}
+	for _, forbidden := range []string{
+		"run_command", "list_dir", "read_file", "task_list", "task_kill",
+		"compact", "task", "todo_write",
+	} {
+		if slices.Contains(got, forbidden) {
+			t.Fatalf("bot tool face must not expose %q: %v", forbidden, got)
 		}
 	}
 }

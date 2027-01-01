@@ -309,6 +309,7 @@ func (s *Store) CreateSession(ctx context.Context, meta session.Meta) (session.S
 	return session.Session{
 		ID: sid, TenantID: sc.TenantID, ParentID: meta.ParentID, Kind: kind,
 		Title: meta.Title, Model: meta.Model, Workspace: ws, Depth: meta.Depth,
+		SubjectID: subject,
 		CreatedAt: time.UnixMilli(now).UTC(), UpdatedAt: time.UnixMilli(now).UTC(),
 	}, nil
 }
@@ -777,7 +778,12 @@ func (s *Store) UpsertBinding(ctx context.Context, tenant, channel, chatID, sess
 // 和 KindInject 一致）；kind 词表须与 gateway.visibleHistory 同步，空会话为 0。
 // title 来自绑定 session（AI 命名后的可读标题，未命名时是 channel:chatID）。
 func (s *Store) ListByTenant(ctx context.Context, tenant, channel string) ([]map[string]any, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT b.chat_id, b.session_id, b.subject_id, b.created_at, b.last_active,
+	// subject 以会话上的 sessions.subject_id 为准，chat_bindings.subject_id
+	// 只作兜底：旧绑定行的 subject_id 可能为空（issue #9），cron 轮据此
+	// 解析记忆 scope，读错空间会让用户记忆不可见。
+	rows, err := s.db.QueryContext(ctx, `SELECT b.chat_id, b.session_id,
+		COALESCE(NULLIF(sn.subject_id, ''), b.subject_id, '') AS subject_id,
+		b.created_at, b.last_active,
 		COALESCE(sn.title, '') AS title,
 		COALESCE(SUM(CASE WHEN m.kind NOT IN ('compact_boundary','view_clear','fork','turn_end','inject') THEN 1 ELSE 0 END), 0) AS count
 		FROM chat_bindings b

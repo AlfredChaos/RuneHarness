@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"runeharness/internal/agent"
-	"runeharness/internal/bgtask"
 	"runeharness/internal/breaker"
 	"runeharness/internal/compact"
 	"runeharness/internal/config"
@@ -43,8 +42,6 @@ import (
 	"runeharness/internal/scope"
 	"runeharness/internal/session/sqlite"
 	"runeharness/internal/skill"
-	"runeharness/internal/subagent"
-	"runeharness/internal/todo"
 	"runeharness/internal/tools"
 
 	// 容器运行时（alpine）没有 zoneinfo，time.LoadLocation 对任何命名时区
@@ -52,7 +49,7 @@ import (
 	_ "time/tzdata"
 )
 
-const maxToolSteps = 50
+const maxToolSteps = 8
 
 func main() {
 	listen := flag.String("listen", envOr("RUNE_LISTEN", "127.0.0.1:8765"), "listen address")
@@ -124,15 +121,12 @@ func main() {
 		MaxCompletionTokens: cfg.MaxCompletionTokens,
 	}
 	model := llm.NewClientTuned(cfg.APIKey, cfg.BaseURL, cfg.Model, opts)
-	todos := todo.NewManager()
 
 	env := prompt.Env{Workspace: wd, Platform: runtime.GOOS + "/" + runtime.GOARCH}
 	env.Soul = prompt.LoadSoul(os.Getenv("RUNE_SOUL"))
 	if home, err := os.UserHomeDir(); err == nil {
 		env.Skills = skill.Catalog(skill.Scan(filepath.Join(home, ".agents", "skills")))
 	}
-
-	bgm := bgtask.New(filepath.Join(filepath.Dir(dbPath), "tasks"))
 
 	// cron 持久化任务随 workspace；属主锁同 CLI 语义。到点后由 CronRunner
 	// 拉起一轮 agent，结果写入对应 chat。notify outbox 不再写 cron 事件。
@@ -188,61 +182,18 @@ func main() {
 		}
 	}
 
-	// 权限闸与 CLI 同规则；ask 回调由 slot 提供（runner 路由到客户端）。
-	permCfg := permission.Config{
-		SafeTools: []string{"get_current_time", "list_dir", "read_file", todo.ToolName},
-		SafeCommandPrefixes: []string{
-			"ls", "pwd", "echo", "cat", "head", "grep", "wc",
-			"date", "whoami", "hostname", "which",
-			"go version", "go build", "go vet", "go test",
-			"git status", "git log", "git diff", "git show",
-		},
-		ForbiddenPatterns: []string{
-			"rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "shutdown",
-			"reboot", ":(){", "chmod -R 777", "> /dev/", "diskutil",
-		},
-		ForbiddenPaths: []string{
-			".env", "id_rsa", ".pem", ".key", "credentials", "/etc/shadow", ".aws",
-		},
-	}
-	baseTools := []tools.Tool{
-		tools.CurrentTime{}, tools.ListDir{}, tools.ReadFile{Blobs: store},
-		tools.RunCommand{BG: bgm}, todos,
-	}
-	toolSet := slices.Clone(baseTools)
-	if cfg.SubAgent {
-		permCfg.SafeTools = append(permCfg.SafeTools, subagent.ToolName)
-	}
-	toolSet = append(toolSet, bgtask.ListTool{M: bgm}, bgtask.KillTool{M: bgm})
-	permCfg.SafeTools = append(permCfg.SafeTools, bgtask.ListToolName, bgtask.KillToolName)
-	toolSet = append(toolSet, compact.Tool{})
-	if cronStore != nil {
-		toolSet = append(toolSet,
-			cron.CreateTool{S: cronStore}, cron.ListTool{S: cronStore}, cron.DeleteTool{S: cronStore})
-		permCfg.SafeTools = append(permCfg.SafeTools,
-			cron.CreateToolName, cron.ListToolName, cron.DeleteToolName)
-	}
-	if t := memoryTool(mem); t != nil {
-		toolSet = append(toolSet, t)
-		permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)
+	// bot 工具面（issue #14）：只保留只读 memory、cron 三件套与
+	// get_current_time；run_command/文件读写/后台任务/compact/子代理/todo
+	// 不进 bot，运维能力留给独立的 admin bot。
+	registry := tools.NewRegistry(botTools(mem, cronStore)...)
+
+	// bot 工具全部在 safe 名单；ask 回调仍由 slot 提供兜底（runner 路由到
+	// 客户端），名单外的调用一律弹确认。
+	permCfg := permission.Config{}
+	for _, s := range registry.Specs() {
+		permCfg.SafeTools = append(permCfg.SafeTools, s.Name)
 	}
 	desk := permission.New(permCfg)
-
-	var taskTool *subagent.Tool
-	if cfg.SubAgent {
-		taskTool = subagent.New(model, baseTools, subagent.DefaultPrompt, cfg.SubAgentNest)
-		taskTool.Store = store
-		taskTool.CompactCfg = compact.Config{
-			Window: cfg.ContextTokens, MaxOutput: cfg.MaxOutputTokens, Auto: cfg.AutoCompact,
-		}
-		toolSet = append(toolSet, taskTool)
-	}
-	registry := tools.NewRegistry(toolSet...)
-	for _, name := range permCfg.SafeTools {
-		if !registry.Has(name) {
-			slog.Warn("safe tool not registered", "name", name)
-		}
-	}
 	specsJSON, _ := json.Marshal(registry.Specs())
 
 	// 启动配置一览：本次排查只能靠 kubectl+数据库反推生效配置，启动行
@@ -271,7 +222,6 @@ func main() {
 		Window: cfg.ContextTokens, MaxOutput: cfg.MaxOutputTokens,
 		Auto:          cfg.AutoCompact,
 		Overhead:      compact.TextTokens(string(specsJSON)),
-		Reattach:      todos.Snapshot,
 		CompactFrac:   0.5,                     // 占用过半就压缩（bot 决策 2026-10-19）
 		CompactTokens: compactTokens(),         // 1M 窗口下占比线 500K 不可达，加绝对预算
 		HeadMessages:  -1,                      // bot 会话首部是旧寒暄，不钉
@@ -311,26 +261,10 @@ func main() {
 			a.Hooks.OnPreToolUse(brk.Check)
 			a.Hooks.OnPostToolUse(brk.Observe)
 			a.Hooks.OnPreChat(brk.Nag)
-			a.Hooks.OnPreChat(func(context.Context, []agent.Message) string { return bgm.Drain() })
 			a.Hooks.OnPreChat(comp.ReminderHook())
-			a.Hooks.OnPreChat(todos.Nag)
-			a.Hooks.OnUserPromptSubmit(func(context.Context, string) (string, string) {
-				todos.ResetRounds()
-				return "", ""
-			})
-			// 子代理复用同一权限闸：slot 的 ask 通道对子代理同样生效。
-			if taskTool != nil {
-				taskTool.Wire = func(sub *agent.Agent, depth int) {
-					sub.Hooks.OnPreToolUse(permission.NewHook(desk, ask).Check)
-					subBreaker := breaker.New(0, 0)
-					sub.Hooks.OnPreToolUse(subBreaker.Check)
-					sub.Hooks.OnPostToolUse(subBreaker.Observe)
-					sub.Hooks.OnPreChat(subBreaker.Nag)
-				}
-			}
 			// cron 由 CronRunner 在空闲 chat 上单独开一轮，不在用户轮里 Drain，
 			// 避免把定时 prompt 混进用户正在进行的对话。
-			ah := &runner.AgentHarness{Agent: a, Store: store, BgMgr: bgm}
+			ah := &runner.AgentHarness{Agent: a, Store: store}
 			tr, err := ah.New(slotCtx, emit, ask)
 			if err != nil {
 				return nil, err
@@ -475,10 +409,23 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
-	bgm.Shutdown()
 	if mem != nil && cfg.MemoryDream {
 		mem.DreamOnExit(scope.WithScope(context.Background(), gwScope))
 	}
+}
+
+// botTools 是 bot 暴露给模型的完整工具面：get_current_time、cron 三件套
+// （store 非 nil 时）与只读 memory。CLI/TUI 的工具面不在此列。
+func botTools(mem *memory.Memory, cronStore *cron.Store) []tools.Tool {
+	out := []tools.Tool{tools.CurrentTime{}}
+	if cronStore != nil {
+		out = append(out,
+			cron.CreateTool{S: cronStore}, cron.ListTool{S: cronStore}, cron.DeleteTool{S: cronStore})
+	}
+	if t := memoryTool(mem); t != nil {
+		out = append(out, t)
+	}
+	return out
 }
 
 // memoryTool 返回 bot 注册的记忆工具：始终只读（read/list/about/history），

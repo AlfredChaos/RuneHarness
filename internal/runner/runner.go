@@ -234,6 +234,13 @@ type TurnOutcome struct {
 	Error        string       `json:"error,omitempty"`
 }
 
+// SessionSubjectResolver 由会话存储可选实现：按 session id 返回会话上的
+// subject 归属。cron 轮解析记忆 scope 时以 sessions.subject_id 为准——
+// 旧数据的 chat_bindings.subject_id 可能为空（issue #9）。
+type SessionSubjectResolver interface {
+	SessionSubject(ctx context.Context, sessionID string) (string, error)
+}
+
 // Binder 解析 (channel,chat_id) -> session_id 的持久映射。
 type Binder interface {
 	// GetBinding 返回 chat 映射的 session id；未建绑定时返回空串。

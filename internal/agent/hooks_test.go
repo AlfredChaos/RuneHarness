@@ -9,15 +9,21 @@ import (
 	"runeharness/internal/tools"
 )
 
-// stubLLM 按脚本依次返回 Response，并记录每次收到的 history。
+// stubLLM 按脚本依次返回 Response，并记录每次收到的 history 与工具清单。
 type stubLLM struct {
 	script    []Response
 	calls     int
 	histories [][]Message
+	specs     [][]tools.Spec
 }
 
-func (s *stubLLM) Chat(_ context.Context, history []Message, _ []tools.Spec, _ func(Partial)) (Response, error) {
+func (s *stubLLM) Chat(_ context.Context, history []Message, specs []tools.Spec, _ func(Partial)) (Response, error) {
 	s.histories = append(s.histories, append([]Message(nil), history...))
+	s.specs = append(s.specs, specs)
+	if s.calls >= len(s.script) {
+		s.calls++
+		return Response{}, errors.New("stubLLM: script exhausted")
+	}
 	r := s.script[s.calls]
 	s.calls++
 	return r, nil
@@ -235,9 +241,9 @@ func TestMaxStepsErrorPreservesHistory(t *testing.T) {
 	ran := 0
 	reg := tools.NewRegistry(stubTool{spec: tools.Spec{Name: "t"}, ran: &ran, out: "ok"})
 	llm := &stubLLM{script: []Response{
-		toolCallResp(ToolCall{ID: "1", Name: "t", Arguments: json.RawMessage(`{}`)}),
-		toolCallResp(ToolCall{ID: "2", Name: "t", Arguments: json.RawMessage(`{}`)}),
-		toolCallResp(ToolCall{ID: "3", Name: "t", Arguments: json.RawMessage(`{}`)}),
+		toolCallResp(ToolCall{ID: "1", Name: "t", Arguments: json.RawMessage(`{"n":1}`)}),
+		toolCallResp(ToolCall{ID: "2", Name: "t", Arguments: json.RawMessage(`{"n":2}`)}),
+		toolCallResp(ToolCall{ID: "3", Name: "t", Arguments: json.RawMessage(`{"n":3}`)}),
 	}}
 	a := New(llm, reg, 3)
 

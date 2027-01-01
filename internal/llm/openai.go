@@ -407,6 +407,9 @@ func assistantParam(m agent.Message) openai.ChatCompletionMessageParamUnion {
 }
 
 func toTools(specs []tools.Spec) []openai.ChatCompletionToolUnionParam {
+	if len(specs) == 0 {
+		return nil // 空清单保持 nil：请求里不带 tools 字段（循环触顶收口）
+	}
 	out := make([]openai.ChatCompletionToolUnionParam, 0, len(specs))
 	for _, s := range specs {
 		out = append(out, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{

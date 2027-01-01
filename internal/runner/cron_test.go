@@ -18,19 +18,21 @@ import (
 // chatStore 是按 session 隔离的内存库，并记下 chat_bindings，
 // 用来断言 cron 结果落到指定 chat，而不是写进别的会话。
 type chatStore struct {
-	mu       sync.Mutex
-	nextSID  int
-	nextMsg  int64
-	msgs     map[string][]agent.Message
-	bindings map[string]string // tenant/channel/chat -> session
-	subjects map[string]string
+	mu              sync.Mutex
+	nextSID         int
+	nextMsg         int64
+	msgs            map[string][]agent.Message
+	bindings        map[string]string // tenant/channel/chat -> session
+	subjects        map[string]string // chat_bindings.subject_id
+	sessionSubjects map[string]string // sessions.subject_id
 }
 
 func newChatStore() *chatStore {
 	return &chatStore{
-		msgs:     map[string][]agent.Message{},
-		bindings: map[string]string{},
-		subjects: map[string]string{},
+		msgs:            map[string][]agent.Message{},
+		bindings:        map[string]string{},
+		subjects:        map[string]string{},
+		sessionSubjects: map[string]string{},
 	}
 }
 
@@ -44,7 +46,20 @@ func (s *chatStore) CreateSession(ctx context.Context, meta session.Meta) (sessi
 	s.nextSID++
 	id := "s" + itoa(s.nextSID)
 	s.msgs[id] = nil
-	return session.Session{ID: id, SubjectID: meta.SubjectID}, nil
+	subject := meta.SubjectID
+	if subject == "" {
+		if sc, err := scope.FromContext(ctx); err == nil {
+			subject = sc.SubjectID
+		}
+	}
+	s.sessionSubjects[id] = subject
+	return session.Session{ID: id, SubjectID: subject}, nil
+}
+
+func (s *chatStore) SessionSubject(ctx context.Context, sessionID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionSubjects[sessionID], nil
 }
 
 func (s *chatStore) Append(ctx context.Context, msg agent.Message) (int64, error) {
@@ -102,13 +117,14 @@ func itoa(n int) string {
 }
 
 type cronHarness struct {
-	store  *chatStore
-	mu     sync.Mutex
-	runs   int
-	inputs []string
-	reply  string
-	fail   error
-	empty  bool
+	store    *chatStore
+	mu       sync.Mutex
+	runs     int
+	inputs   []string
+	subjects []string
+	reply    string
+	fail     error
+	empty    bool
 }
 
 func (h *cronHarness) harness() Harness {
@@ -117,6 +133,9 @@ func (h *cronHarness) harness() Harness {
 			return func(ctx context.Context, hist []agent.Message) ([]agent.Message, error) {
 				h.mu.Lock()
 				h.runs++
+				if sc, err := scope.FromContext(ctx); err == nil {
+					h.subjects = append(h.subjects, sc.SubjectID)
+				}
 				if n := len(hist); n > 0 {
 					h.inputs = append(h.inputs, hist[n-1].Content)
 				}
@@ -415,5 +434,42 @@ func TestCronRunnerRunRequeuesFailedHandle(t *testing.T) {
 	left := sched.Drain()
 	if len(left) != 1 || left[0].Task.ID != "job1" {
 		t.Fatalf("failed Handle must requeue the event, got %+v", left)
+	}
+}
+
+// issue #9：chat_bindings.subject_id 为空而 sessions.subject_id = app 时，
+// cron 轮解析出的 ChatKey.SubjectID 必须是 app，与手聊轮同一记忆空间。
+func TestCronResolveSubjectFromSessionWhenBindingEmpty(t *testing.T) {
+	store := newChatStore()
+	store.bindings["local/bear/main"] = "s-app"
+	store.subjects["local/bear/main"] = "" // 旧绑定行 subject_id 为空
+	store.sessionSubjects["s-app"] = "app"
+	store.msgs["s-app"] = nil
+	h := &cronHarness{store: store, reply: "hi"}
+	mgr, _, _, cr := newCronFixture(t, h)
+	cr.cfg.ListChats = func(tenant string) []ChatKey {
+		// 模拟只拿到 chat_bindings 的空 subject_id。
+		return []ChatKey{{TenantID: tenant, Channel: "bear", ChatID: "main",
+			SubjectID: store.subjects["local/bear/main"]}}
+	}
+
+	ev := cron.Event{Task: cron.Task{ID: "job1", Prompt: "hello", Tenant: "local", ChatID: "main"}}
+	key := cr.resolve(context.Background(), ev)
+	if key.SubjectID != "app" {
+		t.Fatalf("resolved SubjectID = %q, want app (from sessions.subject_id)", key.SubjectID)
+	}
+	if manual := (ChatKey{TenantID: "local", Channel: "bear", ChatID: "main", SubjectID: "app"}); key != manual {
+		t.Fatalf("cron key = %+v, want same key as manual chat %+v", key, manual)
+	}
+
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitRuns(t, h, 1)
+	waitIdle(t, mgr, key)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.subjects) != 1 || h.subjects[0] != "app" {
+		t.Fatalf("cron turn scope subject = %v, want [app]", h.subjects)
 	}
 }
