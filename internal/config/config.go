@@ -110,6 +110,8 @@ var modelWindows = []struct {
 	{"minimax-", 1_000_000},
 	{"kimi-", 256_000},
 	{"moonshot-", 256_000},
+	// deepseek-flash 生产实测窗口为 1M（#17）；更长的前缀优先于 deepseek- 家族。
+	{"deepseek-flash", 1_000_000},
 	{"deepseek-", 128_000},
 	{"qwen3-", 262_144},
 	{"qwen", 131_072},

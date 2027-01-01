@@ -37,20 +37,32 @@ go test . ./internal/...
 - 存储是 append-only 的消息行（含 kind 控制行），发送形态由
   `session.Fold` 组装：system + 首部（前 3 条真实用户消息）+ 最新摘要 +
   尾部（最近 40 个用户轮、≤40K token）。压缩只动中段。
-- 三条线（token 估算，128K 窗口为例）：提醒线 W−56K 注入"可择机压缩"
-  提醒（每周期一次）；强制压缩线 W−33K 触发卸载→摘要；阻断线 W−20K 拒发。
+- 三条线（token 估算）：强制压缩线 = 窗口 20%（夹 150–250K，1M 窗口
+  200K，小窗口受 W−36K 封顶）；提醒线 = 压缩线 − 20K（1M 为 180K，
+  小窗口上限 W−56K 即四段预留合计）；阻断线 = W−20K；四段预留 56K 与
+  MinWindow 64K 不变；模型表含 `deepseek-flash → 1M`。
+- 每轮（每次 Chat 前，不等压缩线）工具结果预算治理：总预算 20–30K token，
+  最近 3–5 个工具调用组保留原文，超预算旧结果落 blob + 索引；被较新同键
+  调用取代的旧结果无论大小都卸载（内容逐字节相同的重复直接清除）；豁免
+  只有不可重建的 task 结论（≤8K）与 compact 结果，memory read 按普通结果
+  处理。每次 `Maintain` 记一条总账日志：system / memory / history / tool /
+  total / dropped / read / offloaded。
 - 三个入口共用 `Compactor.Compact`：模型 `compact` 工具（loop 按名特判，
   不执行 Run）、TUI `/compact`（manual，熔断时仍可试探）、reactive
   （端点报 ErrContextLength 后压缩一次重试一次）。
 - 源头第 0 档：单条工具结果 >8KB 回填时落 blob 换头尾各 1,500 字符 +
   `blob://<ref>` 指针；参数 >2K 在 assistant 落库前同样落 blob；含 NUL /
   非法 UTF-8 的工具输出被拒，`read_file` 直接拒 `.db` 与二进制文件（文案
-  指向 `memory read`）。压缩时中段结果全部落 blob（过期结果与大参数先行）。
+  指向 `memory read`）。超预算的旧结果与过期结果落 blob 换索引（每轮治理，
+  见上），大参数在超过 2K 时先行。
   `read_file` 用 `blob://` 读回，`blob://` 只能读当前会话及其祖先的 blob。
-- 摘要为滚动增量（旧摘要 + 新中段事件），`parseSummary` 接受 `# SUMMARY`
-  等标题变体、解析失败重试一次；失败三类（调用错/缺 SUMMARY 段/压缩无效）
-  计入 `session_state` 的熔断计数，连续 3 次熔断，失败现场（发送形态、
-  原始响应、错误原文）落 `compact_failures` 表；日志在
+- 摘要为滚动增量（旧摘要 + 新中段事件）；产物 ≤8K token、尾部 ≤40K；
+  压缩前先 flush 记忆（`memory.Flush`，输入 ≤8,000 字）；`parseSummary`
+  接受 `# SUMMARY` 等标题变体；保真校验（防编造）：引文/路径/blob 引用
+  须在输入有原文，`[correction]`/`[permanent]` 行不得零依据，解析或校验
+  失败带纠正指令重试一次；失败四类（调用错/缺 SUMMARY 段/防编造/压缩
+  无效）计入 `session_state` 的熔断计数，连续 3 次熔断，失败现场（发送
+  形态、原始响应、错误原文）落 `compact_failures` 表；日志在
   `~/.rune/rune.log`（TUI 占终端，不写 stderr）。
 - 子代理共享同一压缩器：Subagent 模式把任务消息钉入首部、提醒换成
   "收尾"文案、normal 型 spawn 前对继承快照先卸载；子会话以 `kind='fork'`

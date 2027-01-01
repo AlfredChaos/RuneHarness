@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -216,17 +215,40 @@ func main() {
 	// AI 命名（ALF-130）：成功轮次结束后异步生成 ≤12 字标题写回 sessions.title。
 	namer := &naming.Namer{Store: store, LLM: model}
 
+	// 记忆注入被预算丢弃的条目名按会话记最近一次渲染，供每轮总账 dropped 字段。
+	// 生命周期：只在 Render 成功后 Store（[]string 落库后不再改写，sync.Map 保证
+	// 并发读安全）；Version/Render 失败时保留旧 system，旧 dropped 与当前 system
+	// 仍一致；条目数按本进程服务的会话数有界，无会话级删除钩子但值很小（名字列表）。
+	var memDropped sync.Map // sessionID -> []string
+
 	// 压缩器全进程共享一个实例：compact 是会话无关的（熔断/游标全在
 	// session_state，key 按 ctx 里的 session id），槽位间复用安全。
-	comp, err := compact.New(model, store, compact.Config{
+	// 压缩线由 Config 的默认口径给出（1M 窗口的 20% = 200K，提醒线 180K，#17）。
+	compCfg := compact.Config{
 		Window: cfg.ContextTokens, MaxOutput: cfg.MaxOutputTokens,
-		Auto:          cfg.AutoCompact,
-		Overhead:      compact.TextTokens(string(specsJSON)),
-		CompactFrac:   0.5,                     // 占用过半就压缩（bot 决策 2026-10-19）
-		CompactTokens: compactTokens(),         // 1M 窗口下占比线 500K 不可达，加绝对预算
-		HeadMessages:  -1,                      // bot 会话首部是旧寒暄，不钉
-		Prompt:        compact.CompanionPrompt, // 纠正优先、带标签的陪伴版
-	})
+		Auto:         cfg.AutoCompact,
+		Overhead:     compact.TextTokens(string(specsJSON)),
+		HeadMessages: -1,                      // bot 会话首部是旧寒暄，不钉
+		Prompt:       compact.CompanionPrompt, // 纠正优先、带标签的陪伴版
+		DroppedMemory: func(ctx context.Context) []string {
+			sc, err := scope.FromContext(ctx)
+			if err != nil || sc.SessionID == "" {
+				return nil
+			}
+			if v, ok := memDropped.Load(sc.SessionID); ok {
+				return v.([]string)
+			}
+			return nil
+		},
+	}
+	if mem != nil {
+		// 压缩前 flush 记忆（≤8,000 字）：摘要把中间段折叠前先沉淀持久事实。
+		compCfg.FlushMemory = func(ctx context.Context, events []agent.Message) error {
+			_, err := mem.Flush(ctx, events)
+			return err
+		}
+	}
+	comp, err := compact.New(model, store, compCfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -313,6 +335,9 @@ func main() {
 					reason = "first"
 				}
 				sc, _ := scope.FromContext(ctx)
+				if sc.SessionID != "" {
+					memDropped.Store(sc.SessionID, r.Dropped)
+				}
 				slog.Info("memory: injected", "session", sc.SessionID,
 					"space", sc.TenantID+"/"+sc.SubjectID,
 					"l0_bytes", r.L0Bytes, "pinned_bytes", r.PinnedBytes,
@@ -445,18 +470,6 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// compactTokens 是 bot 的绝对压缩预算（RUNE_COMPACT_TOKENS，默认 80K）。
-// 7 个月历史全量回放（235K token）造成旧故事回流、代称混乱，压缩线要按
-// 量触发，不能等到窗口占比。0 或非法值回落默认；负数关闭预算。
-func compactTokens() int {
-	const def = 80_000
-	v, err := strconv.Atoi(os.Getenv("RUNE_COMPACT_TOKENS"))
-	if err != nil || v == 0 {
-		return def
-	}
-	return max(v, 0)
 }
 
 // warnPostBudget 在 system 重建时检查压缩余量：最坏压缩后体积（system +

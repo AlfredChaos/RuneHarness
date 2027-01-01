@@ -13,10 +13,11 @@ import (
 	"runeharness/internal/session"
 )
 
-// 摘要失败的三类（plan §4.8），都计入熔断。
+// 摘要失败的四类（plan §4.8 + #17 防编造），都计入熔断。
 var (
 	errSummaryCall     = errors.New("summary_call_error")
 	errUnparsable      = errors.New("summary_unparsable")
+	errFabricated      = errors.New("summary_fabricated")
 	errIneffective     = errors.New("compaction_ineffective")
 	errNothingToShrink = fmt.Errorf("%w: middle segment is empty", errIneffective)
 )
@@ -60,6 +61,13 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 	if len(events) == 0 {
 		return nil, errNothingToShrink
 	}
+	// 压缩前 flush 记忆（提案 §2.4 第 2 档）：把即将被摘要折叠的事件先交给
+	// 记忆层消化；失败只告警，不阻断压缩。
+	if c.cfg.FlushMemory != nil {
+		if ferr := c.cfg.FlushMemory(ctx, events); ferr != nil {
+			slog.Warn("pre-compaction memory flush failed", "session", sessionOf(ctx), "err", ferr)
+		}
+	}
 
 	started := time.Now()
 	var chunks int
@@ -71,30 +79,12 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 			return nil, &summaryError{err: err}
 		}
 		system := c.systemPrompt(extra)
-		raw, err := c.callSummary(ctx, system, input)
+		s, attempt, err := c.summarizeChunk(ctx, system, input, chunk, text)
 		if err != nil {
 			return nil, err
 		}
-		s, ok := parseSummary(raw)
-		attempt := summaryTrace{Payload: requestPayload(system, input), Response: raw}
-		if !ok {
-			// 解析失败重试一次：明确要求字面 SUMMARY: 标题，多次失败不再重试。
-			retrySystem := system + "\n- Your previous reply had no parsable SUMMARY section. " +
-				`Output a line starting with "SUMMARY:" followed by the updated summary.`
-			raw, err = c.callSummary(ctx, retrySystem, input)
-			if err != nil {
-				return nil, err
-			}
-			attempt = summaryTrace{Payload: requestPayload(retrySystem, input), Response: raw}
-			if s, ok = parseSummary(raw); !ok {
-				return nil, &summaryError{
-					err:   fmt.Errorf("%w: reply has no parsable SUMMARY section", errUnparsable),
-					trace: attempt,
-				}
-			}
-		}
 		last = attempt
-		text = s
+		text = capSummary(s, summaryBudget)
 		chunks++
 	}
 	if c.cfg.Reattach != nil {
@@ -102,6 +92,7 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 			text += "\n\n" + r
 		}
 	}
+	text = capSummary(text, summaryBudget)
 	summary := agent.Message{Role: agent.RoleUser, Kind: agent.KindSummary, Content: summaryHeader + text + summaryFooter}
 
 	next := pick(view, seg.system)
@@ -150,6 +141,88 @@ func (c *Compactor) summarize(ctx context.Context, view []agent.Message, seg seg
 		"tail_tokens", tailTok, "chunks", chunks,
 		"duration_ms", time.Since(started).Milliseconds())
 	return next, nil
+}
+
+// summarizeChunk 做一次摘要调用：解析失败或保真校验（防编造）不通过时带
+// 纠正指令重试一次（合计最多两次调用）；重试后仍解析失败按 errUnparsable、
+// 仍含明确编造（不存在的 blob 引用/路径）按 errFabricated 失败并附现场；
+// 只剩 soft 项（引文转述、事实行词面未命中）时接受并告警。
+func (c *Compactor) summarizeChunk(ctx context.Context, system, input string, chunk []agent.Message, oldSummary string) (string, summaryTrace, error) {
+	raw, err := c.callSummary(ctx, system, input)
+	if err != nil {
+		return "", summaryTrace{}, err
+	}
+	attempt := summaryTrace{Payload: requestPayload(system, input), Response: raw}
+	s, ok := parseSummary(raw)
+	var hard, soft []string
+	if ok {
+		hard, soft = fidelityProblems(s, chunk, oldSummary)
+	}
+	if ok && len(hard) == 0 && len(soft) == 0 {
+		return s, attempt, nil
+	}
+	note := retryNote(ok, hard, soft)
+	slog.Info("summary retry", "session", sessionOf(ctx), "reason", clip(note, 240))
+	retrySystem := system + "\n- " + note
+	raw, err = c.callSummary(ctx, retrySystem, input)
+	if err != nil {
+		return "", summaryTrace{}, err
+	}
+	attempt = summaryTrace{Payload: requestPayload(retrySystem, input), Response: raw}
+	s, ok = parseSummary(raw)
+	if !ok {
+		return "", attempt, &summaryError{
+			err:   fmt.Errorf("%w: reply has no parsable SUMMARY section", errUnparsable),
+			trace: attempt,
+		}
+	}
+	hard, soft = fidelityProblems(s, chunk, oldSummary)
+	if len(hard) > 0 {
+		return "", attempt, &summaryError{
+			err:   fmt.Errorf("%w: %s", errFabricated, strings.Join(hard, "; ")),
+			trace: attempt,
+		}
+	}
+	if len(soft) > 0 {
+		slog.Warn("summary accepted with unverified claims", "session", sessionOf(ctx),
+			"claims", soft)
+	}
+	return s, attempt, nil
+}
+
+// retryNote 生成重试的纠正指令：解析失败要字面 SUMMARY: 标题；保真问题
+// 列出 hard/soft 项并要求逐字引用或删除无依据内容。
+func retryNote(parsed bool, hard, soft []string) string {
+	if !parsed {
+		// 解析失败：明确要求字面 SUMMARY: 标题。
+		return "Your previous reply had no parsable SUMMARY section. " +
+			`Output a line starting with "SUMMARY:" followed by the updated summary.`
+	}
+	all := append(append([]string{}, hard...), soft...)
+	return "Your previous summary contained claims not supported by the input: " +
+		strings.Join(all, "; ") +
+		". Rewrite it: keep only facts present in EXISTING SUMMARY or NEW EVENTS, quote the user verbatim, and remove anything you cannot ground."
+}
+
+// capSummary 把摘要正文压到 budget token 以内（摘要产物 ≤8K）：超出时按
+// rune 二分裁剪并留省略标记，保证产物上限不被模型忽略。
+func capSummary(s string, budget int) string {
+	if TextTokens(s) <= budget {
+		return s
+	}
+	const marker = "\n…[summary truncated]"
+	limit := max(0, budget-TextTokens(marker))
+	r := []rune(s)
+	lo, hi := 0, len(r)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if TextTokens(string(r[:mid])) <= limit {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return string(r[:lo]) + marker
 }
 
 // callSummary 发起一次摘要调用；失败时把发送形态随错误带回，供失败留痕。

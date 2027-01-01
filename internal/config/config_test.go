@@ -12,6 +12,8 @@ func TestContextWindowResolution(t *testing.T) {
 		{"", "MiniMax-M3", 1_000_000}, // 百万家族
 		{"", "minimax-m1", 1_000_000}, // 大小写不敏感
 		{"", "deepseek-chat", 128_000},
+		{"", "deepseek-flash", 1_000_000}, // #17：flash 前缀 1M 优先于 deepseek- 家族
+		{"", "deepseek-flash-v2", 1_000_000},
 		{"", "gpt-4.1-mini", 1_000_000}, // 长前缀优先于 gpt-4o
 		{"", "gpt-4o", 128_000},
 		{"", "qwen3-max", 262_144},

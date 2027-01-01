@@ -149,7 +149,7 @@ func replayCell(ctx context.Context, cfg config.Config, store *sqlite.Store,
 	if useCompact {
 		comp, err := compact.New(client, store, compact.Config{
 			Window: cfg.ContextTokens, MaxOutput: cfg.MaxOutputTokens,
-			CompactFrac: 0.5, HeadMessages: -1, Prompt: compact.CompanionPrompt,
+			HeadMessages: -1, Prompt: compact.CompanionPrompt,
 		})
 		if err != nil {
 			return nil, nil, err
