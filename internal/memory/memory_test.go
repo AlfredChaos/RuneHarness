@@ -24,6 +24,7 @@ type fakeLLM struct {
 	failAt   int
 	lastSys  string
 	lastUser string
+	sysMsgs  []string // 每次调用的 system，按调用顺序
 	userMsgs []string // 每次调用的最后一条消息（user），按调用顺序
 }
 
@@ -32,6 +33,7 @@ func (f *fakeLLM) Chat(_ context.Context, hist []agent.Message, _ []tools.Spec,
 	f.calls++
 	if len(hist) > 0 {
 		f.lastSys = hist[0].Content
+		f.sysMsgs = append(f.sysMsgs, f.lastSys)
 	}
 	if len(hist) > 1 {
 		f.lastUser = hist[len(hist)-1].Content

@@ -116,7 +116,30 @@ func (m *Memory) InjectOnce(ctx context.Context, prompt string) (string, string)
 		"index_bytes", r.IndexBytes, "body_bytes", r.BodyBytes,
 		"dropped", len(r.Dropped), "missing_l0", len(r.MissingL0),
 		"reason", injectReason(first, dirty))
+	m.recordInjected(ctx, r)
 	return prompt + "\n\n" + r.Text, ""
+}
+
+// recordInjected 记下本轮注入的条目名：刷 last_accessed（使用信号，供
+// dream 决定复验顺序 / L1 常驻名单 / 冷却节奏）并进每轮总账日志。
+func (m *Memory) recordInjected(ctx context.Context, r Rendered) {
+	if len(r.Injected) == 0 {
+		return
+	}
+	m.noteUsage(ctx, r.Injected, false)
+	sc, _ := scope.FromContext(ctx)
+	slog.Info("memory: usage", "turn", scope.TurnIDFromContext(ctx),
+		"session", sc.SessionID, "injected", "["+strings.Join(r.Injected, ",")+"]")
+}
+
+// noteUsage 写使用信号：注入只刷 last_accessed，memory read 命中另加 read_count。
+func (m *Memory) noteUsage(ctx context.Context, names []string, read bool) {
+	if len(names) == 0 {
+		return
+	}
+	if err := m.store.TouchUsage(ctx, names, read); err != nil {
+		slog.Warn("memory: usage touch failed", "err", err)
+	}
 }
 
 // injectReason 区分注入动机，仅用于日志。
@@ -138,6 +161,7 @@ type Rendered struct {
 	IndexBytes  int      // L2 索引段字节数（日志口径）
 	Dropped     []string // 因预算/单条上限未进常驻或索引截断的记忆名；不再静默丢
 	MissingL0   []string // L0 校验告警：配置的 L0 缺失或 SOUL 引用不在 L0 的名字
+	Injected    []string // 进注入块的条目名（L0+L1 正文 + L2 索引），使用信号用
 	Version     int64    // memory_log 最大 id，即"记忆是否变了"的序号
 }
 
@@ -153,6 +177,7 @@ func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 		return Rendered{}, err
 	}
 	r.Version = v
+	m.recordInjected(ctx, r) // 每轮注入留使用信号（版本变化才重渲染）
 	return r, nil
 }
 

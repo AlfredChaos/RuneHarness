@@ -35,17 +35,29 @@ const (
 	idleCooldownMin = 30 // 空闲路径把冷却从 IntervalMin 降到该分钟数
 )
 
+// DreamOpts 控制一次 dream：手动 / 干跑 / 强制复验。
+type DreamOpts struct {
+	Manual bool // /dream 手动路径：跳过自动门（退出收尾同样走 manual）
+	DryRun bool // 只产出 ops 预览，不落库、不动游标与元数据
+	Verify bool // 本次强制复验 pass（/dream --verify）
+}
+
 // Dream 消化本空间的记忆欠账（全部会话里尚未消化的原始行）。
 // manual=true（/dream）只过锁；自动路径再过熔断/冷却/物料三门。
 // 结果经 OnChange 上报；Skipped 非空表示被门拦下，不算失败。
 func (m *Memory) Dream(ctx context.Context, manual bool) (Stats, error) {
-	return m.dream(ctx, manual, manual)
+	return m.DreamOpts(ctx, DreamOpts{Manual: manual})
 }
 
-// dream 是 Dream 的内部实现：manual 控制门（退出收尾沿用 manual=true 跳过
-// 预判/冷却），allowDelete 单独控制是否允许模型产出 delete——退出收尾与
-// 自动路径都传 false。
-func (m *Memory) dream(ctx context.Context, manual, allowDelete bool) (Stats, error) {
+// DreamOpts 是 Dream 的带选项版本：/dream --dry-run 与 /dream --verify。
+func (m *Memory) DreamOpts(ctx context.Context, opts DreamOpts) (Stats, error) {
+	return m.dream(ctx, opts)
+}
+
+// dream 是 Dream 的内部实现。手动路径与退出收尾的 allowDelete 都按
+// 非自动路径处理（manual 才允许 delete）；干跑不写库、不推游标、
+// 不动任何 memory_meta。
+func (m *Memory) dream(ctx context.Context, opts DreamOpts) (Stats, error) {
 	if m.sess == nil || m.llm == nil {
 		return Stats{}, fmt.Errorf("memory: dream needs session store and LLM")
 	}
@@ -53,23 +65,41 @@ func (m *Memory) dream(ctx context.Context, manual, allowDelete bool) (Stats, er
 	if err != nil {
 		return Stats{}, err
 	}
-	unlock, ok, err := m.store.Lock(ctx, lockTTL)
-	if err != nil {
-		return Stats{}, err
+	allowDelete := opts.Manual && !opts.DryRun
+	if !opts.DryRun {
+		unlock, ok, err := m.store.Lock(ctx, lockTTL)
+		if err != nil {
+			return Stats{}, err
+		}
+		if !ok {
+			return Stats{Skipped: "another dream is running"}, nil
+		}
+		defer unlock()
 	}
-	if !ok {
-		return Stats{Skipped: "another dream is running"}, nil
-	}
-	defer unlock()
 
 	arrears, total, err := m.arrears(ctx, sc)
 	if err != nil {
 		return Stats{}, err
 	}
 	if total == 0 {
+		var stats Stats
+		stats.DryRun = opts.DryRun
+		if opts.Verify || m.verifyDue(ctx) {
+			vs, verr := m.verifySpace(ctx, opts.Verify, opts.DryRun)
+			if verr != nil {
+				if opts.Verify {
+					return stats, verr
+				}
+				slog.Warn("memory: verify failed", "err", verr)
+			}
+			accumulateVerify(&stats, vs)
+			if vs.Sampled > 0 {
+				return stats, nil
+			}
+		}
 		return Stats{Skipped: "no unprocessed rows"}, nil
 	}
-	if !manual {
+	if !opts.Manual {
 		// 空闲路径：欠账会话全部静默满 idleDreamMin 时，冷却降到
 		// idleCooldownMin 且免 MinRows——她纠正完去洗澡，15-30 分钟内
 		// 规则就该进 system，而不是等满 2 小时（plan §3.6）。
@@ -84,8 +114,11 @@ func (m *Memory) dream(ctx context.Context, manual, allowDelete bool) (Stats, er
 		}
 		// 预判门：正式消化前让 LLM 先扫一遍摘要，判断这批有没有值得
 		// 沉淀的新信息；答 no 就推 cursor 标已消化、跳过完整提取。
-		if skip, why := m.preflight(ctx, arrears); skip {
-			return Stats{Skipped: why}, nil
+		// 干跑不能让预判推游标，跳过这道门。
+		if !opts.DryRun {
+			if skip, why := m.preflight(ctx, arrears); skip {
+				return Stats{Skipped: why}, nil
+			}
 		}
 		if idle {
 			slog.Info("memory: idle dream", "rows", total,
@@ -93,35 +126,90 @@ func (m *Memory) dream(ctx context.Context, manual, allowDelete bool) (Stats, er
 		}
 	}
 	var stats Stats
+	stats.DryRun = opts.DryRun
 	for space, group := range arrears {
 		// 按归属 space 逐组消化：extract/落库/cursor 都用会话真实 scope，
 		// system 伪租户只负责枚举不负责写。
 		gsc := group[0].sc // 组内所有会话同 space → 同归属 scope
 		gctx := scope.WithScope(ctx, gsc)
-		gs, err := m.digest(gctx, group, allowDelete)
+		gs, err := m.digest(gctx, group, allowDelete, opts.DryRun)
 		stats.Sessions += gs.Sessions
 		stats.Rows += gs.Rows
 		stats.OpsApplied += gs.OpsApplied
+		stats.Preview = append(stats.Preview, gs.Preview...)
 		if err != nil {
-			m.bumpFailures(ctx)
+			if !opts.DryRun {
+				m.bumpFailures(ctx)
+			}
 			return stats, err
 		}
-		m.markDirty(gsc) // 下一条 user 消息重注新索引（按真实归属）
+		if !opts.DryRun {
+			m.markDirty(gsc) // 下一条 user 消息重注新索引（按真实归属）
+		}
 		if n, _ := m.store.Count(gctx); n >= tidyMinRows || gs.OpsApplied >= tidyMinOps {
-			stats.TidyMerged += m.tidy(gctx)
+			n, prev := m.tidy(gctx, opts.DryRun)
+			stats.TidyMerged += n
+			stats.Preview = append(stats.Preview, prev...)
+		}
+		// 复验 pass：每周一次、常驻条目 30 天未验、手动 /dream 或 --verify。
+		if opts.Verify || m.verifyDue(gctx) {
+			vs, verr := m.verifySpace(gctx, opts.Verify, opts.DryRun)
+			if verr != nil {
+				if opts.Verify {
+					return stats, verr
+				}
+				slog.Warn("memory: verify failed", "err", verr)
+			}
+			accumulateVerify(&stats, vs)
+			if vs.Corrected > 0 && !opts.DryRun {
+				stats.OpsApplied += vs.Corrected
+				m.markDirty(gsc)
+			}
 		}
 		_ = space // 组键即 spaceKey，仅供诊断阅读
 	}
-	m.clearFailures(ctx)
-	_ = m.store.SetMeta(ctx, metaLastDream, time.Now().Format(time.RFC3339Nano))
-	if m.OnChange != nil && stats.OpsApplied+stats.TidyMerged > 0 {
+	if !opts.DryRun {
+		m.clearFailures(ctx)
+		_ = m.store.SetMeta(ctx, metaLastDream, time.Now().Format(time.RFC3339Nano))
+	}
+	if m.OnChange != nil && !opts.DryRun && stats.OpsApplied+stats.TidyMerged > 0 {
 		m.OnChange(stats)
 	}
 	return stats, nil
 }
 
+// accumulateVerify 把一次复验结果并进 Stats（多 space 分组时逐组累加）。
+func accumulateVerify(stats *Stats, vs VerifyStats) {
+	stats.Verify.Sampled += vs.Sampled
+	stats.Verify.Confirmed += vs.Confirmed
+	stats.Verify.Corrected += vs.Corrected
+	stats.Verify.Stale += vs.Stale
+	stats.Verify.Results = append(stats.Verify.Results, vs.Results...)
+	stats.Preview = append(stats.Preview, vs.Preview...)
+	if stats.Verify.Skipped == "" {
+		stats.Verify.Skipped = vs.Skipped
+	}
+}
+
+// usageHot 报告本空间 24h 内是否有被 memory read 命中的条目：
+// 高价值易变信息在用 → 冷却减半，规则更快生效。
+func (m *Memory) usageHot(ctx context.Context) bool {
+	rows, err := m.store.BodiesOf(ctx, nil)
+	if err != nil {
+		return false
+	}
+	for _, r := range rows {
+		if r.ReadCount > 0 && !r.LastAccessed.IsZero() &&
+			time.Since(r.LastAccessed) < 24*time.Hour {
+			return true
+		}
+	}
+	return false
+}
+
 // autoGates 是自动 dream 的前两道门（锁已由调用方检查）：熔断与冷却。
-// idle 时冷却?从 IntervalMin 降到 idleCooldownMin。
+// idle 时冷却从 IntervalMin 降到 idleCooldownMin；使用信号热（24h 内有
+// memory read 命中）时冷却再减半。
 func (m *Memory) autoGates(ctx context.Context, idle bool) (bool, string) {
 	if s, _ := m.store.Meta(ctx, metaFailures); s != "" {
 		if n, _ := strconv.Atoi(s); n >= maxConsecFail {
@@ -131,6 +219,9 @@ func (m *Memory) autoGates(ctx context.Context, idle bool) (bool, string) {
 	cooldown := time.Duration(m.prof.Dream.IntervalMin) * time.Minute
 	if idle {
 		cooldown = time.Duration(idleCooldownMin) * time.Minute
+	}
+	if m.usageHot(ctx) && cooldown > 2*time.Duration(idleCooldownMin)*time.Minute {
+		cooldown /= 2
 	}
 	if s, _ := m.store.Meta(ctx, metaLastDream); s != "" {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil && time.Since(t) < cooldown {
@@ -194,6 +285,11 @@ func (m *Memory) arrears(ctx context.Context, sc scope.Scope) (map[string][]arre
 			want != spaceKey(sc, m.prof) {
 			continue
 		}
+		// system scope 跨租户枚举：分桶键带上租户，跨会话合并/落库只在
+		// 同租户同空间内发生（gsc 取组首会话的 scope）。
+		if sc.System {
+			want = ssc.TenantID + "|" + want
+		}
 		raw, err := m.sess.LoadRawHistory(ctx, sess.ID)
 		if err != nil {
 			// 单个会话读失败只跳过它——不能让一条坏会话堵住其他会话的欠账。
@@ -221,10 +317,19 @@ func (m *Memory) arrears(ctx context.Context, sc scope.Scope) (map[string][]arre
 
 // digest 逐会话逐批消化：side-query 出 ops → 校验 → 事务落库 → 推水位。
 // 单批失败整体返回错误，水位停在最后一个成功批——下次 dream 接着还。
-// allowDelete 由 Dream 的 manual 参数决定：自动路径禁 delete。
-func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete bool) (Stats, error) {
-	var stats Stats
+// 同 space 多个会话未读行合计 ≤BatchRows 时合并成一次 extract（issue #19），
+// 让反复出现的跨会话纠正模式可见。dryRun=true 时不落库、不推水位，
+// ops 进 Preview。
+func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete, dryRun bool) (Stats, error) {
 	sort.Slice(arrears, func(i, j int) bool { return arrears[i].sess.ID < arrears[j].sess.ID })
+	total := 0
+	for _, a := range arrears {
+		total += len(a.rows)
+	}
+	if len(arrears) > 1 && total <= m.prof.Dream.BatchRows {
+		return m.digestMerged(ctx, arrears, allowDelete, dryRun)
+	}
+	var stats Stats
 	for _, a := range arrears {
 		sid := a.sess.ID
 		rows := a.rows
@@ -234,7 +339,7 @@ func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete bool)
 				batch = rows[:m.prof.Dream.BatchRows]
 			}
 			rows = rows[len(batch):]
-			// 每批按本批文本重新挑候选正文，相关旧条目不再被前缀截断丢掉。
+			// 每批重新组装 system：前一批落库的新记忆要进后一批的已有记忆视图。
 			sys, err := m.dreamSystem(ctx, batchText(batch), allowDelete)
 			if err != nil {
 				return stats, err
@@ -243,44 +348,131 @@ func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete bool)
 			if err != nil {
 				return stats, err
 			}
-			ops = m.validateOps(ctx, ops, allowDelete)
-			src := batch[len(batch)-1].ID
 			for i := range ops {
-				ops[i].SourceMsgID = src
+				ops[i].SourceMsgID = batch[len(batch)-1].ID
+				ops[i].SourceSess = sid
 			}
-			if len(ops) > 0 {
-				// 先取旧尺寸再落库：op 应用日志带 old→new 字节，整条替换
-				// 丢规则的事故（memory_log id 33/43）靠这行日志排查。
-				oldLen := map[string]int{}
-				if bodies, e := m.store.BodiesOf(ctx, nil); e == nil {
-					for _, r := range bodies {
-						oldLen[r.Name] = len(r.Body)
-					}
-				}
-				if err := m.store.ApplyOps(ctx, ops, sid); err != nil {
-					return stats, err
-				}
-				stats.OpsApplied += len(ops)
-				for _, op := range ops {
-					slog.Info("memory: op applied", "op", op.Kind, "name", op.Name,
-						"session", sid, "old_bytes", oldLen[op.Name], "new_bytes", len(op.Body))
-				}
+			ops = m.validateOps(ctx, ops, allowDelete)
+			if err := m.commitOps(ctx, ops, dryRun, &stats); err != nil {
+				return stats, err
 			}
 			stats.Rows += len(batch)
-			_ = m.store.SetMeta(ctx, cursorPrefix+sid,
-				strconv.FormatInt(batch[len(batch)-1].ID, 10))
+			if !dryRun {
+				_ = m.store.SetMeta(ctx, cursorPrefix+sid,
+					strconv.FormatInt(batch[len(batch)-1].ID, 10))
+			}
 		}
 		stats.Sessions++
 	}
 	return stats, nil
 }
 
+// digestMerged 把同 space 多个小会话合并成一次 extract：每段带会话标号，
+// 模型用 "src":"<标号>" 标出来源；provenance 落到对应会话的末行。
+func (m *Memory) digestMerged(ctx context.Context, arrears []arrear, allowDelete, dryRun bool) (Stats, error) {
+	var stats Stats
+	var all []agent.Message
+	var text strings.Builder
+	tags := map[string]int{}
+	var tagList []string
+	for i, a := range arrears {
+		tag := fmt.Sprintf("s%d", i+1)
+		tags[tag] = i
+		tagList = append(tagList, tag)
+		fmt.Fprintf(&text, "<session tag=%q title=%q>\n%s</session>\n\n",
+			tag, a.sess.Title, renderRows(a.rows))
+		all = append(all, a.rows...)
+	}
+	sys, err := m.dreamSystem(ctx, batchText(all), allowDelete)
+	if err != nil {
+		return stats, err
+	}
+	sys += "\n" + fmt.Sprintf(sourceTagPrompt, strings.Join(tagList, ", "))
+	ops, err := m.extractText(ctx, sys, "以下是待消化的多个会话记录（合并批次）：\n\n"+text.String())
+	if err != nil {
+		return stats, err
+	}
+	for i := range ops {
+		idx, ok := tags[strings.ToLower(strings.TrimSpace(ops[i].SourceTag))]
+		if !ok {
+			idx = len(arrears) - 1 // 模型没标来源：落到批次末会话，不丢 provenance
+		}
+		a := arrears[idx]
+		ops[i].SourceSess = a.sess.ID
+		ops[i].SourceMsgID = a.rows[len(a.rows)-1].ID
+		ops[i].SourceTag = ""
+	}
+	ops = m.validateOps(ctx, ops, allowDelete)
+	if err := m.commitOps(ctx, ops, dryRun, &stats); err != nil {
+		return stats, err
+	}
+	stats.Rows, stats.Sessions = len(all), len(arrears)
+	if !dryRun {
+		for _, a := range arrears {
+			_ = m.store.SetMeta(ctx, cursorPrefix+a.sess.ID,
+				strconv.FormatInt(a.rows[len(a.rows)-1].ID, 10))
+		}
+	}
+	return stats, nil
+}
+
+// commitOps 落库一批 dream ops（dryRun 时只收集预览行）。落库前先取旧尺寸
+// 留日志：op 应用日志带 old→new 字节，整条替换丢规则的事故（memory_log
+// id 33/43）靠这行排查。
+func (m *Memory) commitOps(ctx context.Context, ops []Op, dryRun bool, stats *Stats) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	if dryRun {
+		stats.Preview = append(stats.Preview, previewOps(ops)...)
+		return nil
+	}
+	oldLen := map[string]int{}
+	if bodies, e := m.store.BodiesOf(ctx, nil); e == nil {
+		for _, r := range bodies {
+			oldLen[r.Name] = len(r.Body)
+		}
+	}
+	if err := m.store.ApplyOps(ctx, ops, ""); err != nil {
+		return err
+	}
+	stats.OpsApplied += len(ops)
+	for _, op := range ops {
+		slog.Info("memory: op applied", "op", op.Kind, "name", op.Name,
+			"session", op.SourceSess, "old_bytes", oldLen[op.Name], "new_bytes", len(op.Body))
+	}
+	return nil
+}
+
+// previewOps 把 ops 渲染成 dry-run 预览行（只打印，不落库）。
+func previewOps(ops []Op) []string {
+	out := make([]string, 0, len(ops))
+	for _, op := range ops {
+		out = append(out, previewOp(op))
+	}
+	return out
+}
+
+// previewOp 是一条 op 的单行预览。
+func previewOp(op Op) string {
+	why := op.Reason
+	if why == "" {
+		why = op.Descr
+	}
+	return fmt.Sprintf("%s %s — %s", op.Kind, op.Name, clip(why, 120))
+}
+
 // extract 是一轮提取 side-query：system 承载契约与已有记忆，
 // user 承载渲染后的会话行。失败即整批失败（不进落库，水位不动）。
 func (m *Memory) extract(ctx context.Context, sys string, rows []agent.Message) ([]Op, error) {
+	return m.extractText(ctx, sys, "以下是待消化的会话记录：\n\n"+renderRows(rows))
+}
+
+// extractText 是 extract 的原始文本形态（跨会话合并批次自带会话分段）。
+func (m *Memory) extractText(ctx context.Context, sys, user string) ([]Op, error) {
 	resp, err := m.llm.Chat(ctx, []agent.Message{
 		{Role: agent.RoleSystem, Content: sys},
-		{Role: agent.RoleUser, Content: "以下是待消化的会话记录：\n\n" + renderRows(rows)},
+		{Role: agent.RoleUser, Content: user},
 	}, nil, nil)
 	if err != nil {
 		return nil, err
@@ -649,12 +841,12 @@ const tidyContract = `整理规则（必须遵守）：
 
 // tidy 是 dream 的第二段：把全部正文（带 updated_at/type/always_inject 元数据）
 // 交给模型找重复/矛盾/过时条目，产出 supersede + merge-into 合并操作。
-// 自动路径禁 delete（allowDelete=false）；返回实际并入删除的条数；
-// 失败只记日志（整理是优化项，失败不拖累提取结果）。
-func (m *Memory) tidy(ctx context.Context) int {
+// 自动路径禁 delete（allowDelete=false）；返回实际并入删除的条数与
+// dry-run 预览行；失败只记日志（整理是优化项，失败不拖累提取结果）。
+func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 	rows, err := m.store.BodiesOf(ctx, nil)
 	if err != nil || len(rows) < 2 {
-		return 0
+		return 0, nil
 	}
 	var b strings.Builder
 	b.WriteString("以下是当前全部记忆（每条带 updated_at / type / always_inject 元数据）。" +
@@ -673,15 +865,11 @@ func (m *Memory) tidy(ctx context.Context) int {
 	}, nil, nil)
 	if err != nil {
 		slog.Warn("memory: tidy call failed", "err", err)
-		return 0
+		return 0, nil
 	}
 	ops := m.validateOps(ctx, parseOps(resp.Message.Content), false)
 	if len(ops) == 0 {
-		return 0
-	}
-	if err := m.store.ApplyOps(ctx, ops, ""); err != nil {
-		slog.Warn("memory: tidy apply failed", "err", err)
-		return 0
+		return 0, nil
 	}
 	n := 0
 	for _, op := range ops {
@@ -689,7 +877,14 @@ func (m *Memory) tidy(ctx context.Context) int {
 			n++
 		}
 	}
-	return n
+	if dryRun {
+		return n, previewOps(ops)
+	}
+	if err := m.store.ApplyOps(ctx, ops, ""); err != nil {
+		slog.Warn("memory: tidy apply failed", "err", err)
+		return 0, nil
+	}
+	return n, nil
 }
 
 func (m *Memory) bumpFailures(ctx context.Context) {
@@ -731,7 +926,7 @@ func (m *Memory) DreamTicker(ctx context.Context) {
 func (m *Memory) DreamOnExit(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, exitTimeout)
 	defer cancel()
-	st, err := m.dream(ctx, true, false)
+	st, err := m.dream(ctx, DreamOpts{Manual: true})
 	switch {
 	case err != nil:
 		slog.Warn("memory: exit dream failed", "err", err)

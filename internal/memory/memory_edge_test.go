@@ -302,9 +302,10 @@ func TestDreamPartialFailureResume(t *testing.T) {
 			{ID: "s1", Kind: session.KindMain, Workspace: "/ws/proj"},
 			{ID: "s2", Kind: session.KindMain, Workspace: "/ws/proj"},
 		},
+		// 两会话合计 320 行 > BatchRows(300)：不触发跨会话合并，保持逐会话分批。
 		rows: map[string][]agent.Message{
-			"s1": {{ID: 1, Role: agent.RoleUser, Content: "a"}, {ID: 2, Role: agent.RoleUser, Content: "b"}},
-			"s2": {{ID: 3, Role: agent.RoleUser, Content: "c"}, {ID: 4, Role: agent.RoleUser, Content: "d"}},
+			"s1": makeRows(1, 160, "a"),
+			"s2": makeRows(161, 160, "c"),
 		},
 	}
 	llm := &fakeLLM{
@@ -329,8 +330,8 @@ func TestDreamPartialFailureResume(t *testing.T) {
 	if _, e := m.store.Get(ctx, "from-s1"); e != nil {
 		t.Fatal("s1 ops should have been applied")
 	}
-	if cur, _ := m.store.Meta(ctx, cursorPrefix+"s1"); cur != "2" {
-		t.Fatalf("s1 cursor should be 2, got %q", cur)
+	if cur, _ := m.store.Meta(ctx, cursorPrefix+"s1"); cur != "160" {
+		t.Fatalf("s1 cursor should be 160, got %q", cur)
 	}
 	if cur, _ := m.store.Meta(ctx, cursorPrefix+"s2"); cur != "" {
 		t.Fatalf("s2 cursor should be empty, got %q", cur)
@@ -347,9 +348,9 @@ func TestDreamPartialFailureResume(t *testing.T) {
 	if _, e := m.store.Get(ctx, "from-s2"); e != nil {
 		t.Fatal("s2 ops should be applied on resume")
 	}
-	// s1 的行已被水位过滤，不再消化——stats 只记 s2
-	if st.Rows != 2 {
-		t.Fatalf("resume should only digest s2's 2 rows, got %+v", st)
+	// s1 的行已被水位过滤，不再消化——stats 只记 s2 的 160 行
+	if st.Rows != 160 {
+		t.Fatalf("resume should only digest s2's 160 rows, got %+v", st)
 	}
 }
 

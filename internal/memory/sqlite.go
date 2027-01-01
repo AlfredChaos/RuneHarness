@@ -15,7 +15,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 3
+const schemaVersion = 4
 
 // ErrNotFound 表示目标记忆不存在。
 var ErrNotFound = errors.New("memory: not found")
@@ -122,6 +122,35 @@ func (s *store) migrate() error {
 			return err
 		}
 	}
+	// v4：使用/复验信号（issue #19）。memories 增 last_accessed/read_count/
+	// last_verified；memory_verify 记复验判定与原文证据（可回放）。
+	for _, c := range [][3]string{
+		{"memories", "last_accessed", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "read_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "last_verified", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := addColumnIfMissing(tx, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS memory_verify (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			tenant_id  TEXT NOT NULL,
+			space      TEXT NOT NULL,
+			name       TEXT NOT NULL,
+			verdict    TEXT NOT NULL,
+			evidence   TEXT NOT NULL DEFAULT '',
+			reason     TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_verify_space
+			ON memory_verify(tenant_id, space, name, id)`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return err
 	}
@@ -174,7 +203,8 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), updated_at FROM memories
+		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), updated_at,
+		        last_accessed, read_count, last_verified FROM memories
 		 WHERE tenant_id=? AND space=? AND invalid_at=0 ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
 		return nil, err
@@ -183,24 +213,35 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	var out []Header
 	for rows.Next() {
 		var h Header
-		var at int64
-		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &at); err != nil {
+		var at, la, lv int64
+		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &at,
+			&la, &h.ReadCount, &lv); err != nil {
 			return nil, err
 		}
 		h.UpdatedAt = time.Unix(at, 0)
+		h.LastAccessed, h.LastVerified = unixTime(la), unixTime(lv)
 		out = append(out, h)
 	}
 	return out, rows.Err()
 }
 
-const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason`
+// unixTime 把 0 当"从未"（零值 time.Time），非 0 转 Unix 秒。
+func unixTime(sec int64) time.Time {
+	if sec == 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
+const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason, last_accessed, read_count, last_verified`
 
 func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 	var r Row
 	var ents, rels string
-	var cAt, uAt, invAt int64
+	var cAt, uAt, invAt, la, lv int64
 	if err := sc.Scan(&r.Name, &r.Type, &r.Descr, &r.Body, &ents, &rels,
-		&r.SourceSess, &cAt, &uAt, &invAt, &r.InvalidReason); err != nil {
+		&r.SourceSess, &cAt, &uAt, &invAt, &r.InvalidReason,
+		&la, &r.ReadCount, &lv); err != nil {
 		return Row{}, err
 	}
 	_ = json.Unmarshal([]byte(ents), &r.Entities)
@@ -209,6 +250,7 @@ func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 	if invAt > 0 {
 		r.InvalidAt = time.Unix(invAt, 0)
 	}
+	r.LastAccessed, r.LastVerified = unixTime(la), unixTime(lv)
 	return r, nil
 }
 
@@ -297,13 +339,13 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	logIt := func(op Op, oldBody string) error {
+	logIt := func(op Op, oldBody, srcSess string) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO memory_log
 			 (tenant_id, space, name, op, old_body, new_body, reason, sess,
 			  source_msg_id, created_at)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			t, sp, op.Name, op.Kind, oldBody, op.Body, op.Reason, sess,
+			t, sp, op.Name, op.Kind, oldBody, op.Body, op.Reason, srcSess,
 			op.SourceMsgID, now)
 		return err
 	}
@@ -320,6 +362,11 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 			continue
 		}
 		op.Name = name
+		// 跨会话合并批次的 op 带自己的来源会话；单会话路径沿用参数 sess。
+		srcSess := sess
+		if op.SourceSess != "" {
+			srcSess = op.SourceSess
+		}
 		switch op.Kind {
 		case "upsert", "supersede", "update":
 			old := oldBody(name)
@@ -336,10 +383,10 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				  source_sess=excluded.source_sess, updated_at=excluded.updated_at,
 				  invalid_at=0, invalidated_reason=''`,
 				t, sp, name, op.Type, op.Descr, op.Body,
-				string(ents), string(rels), sess, now, now); err != nil {
+				string(ents), string(rels), srcSess, now, now); err != nil {
 				return err
 			}
-			if err := logIt(op, old); err != nil {
+			if err := logIt(op, old, srcSess); err != nil {
 				return err
 			}
 		case "invalidate":
@@ -355,7 +402,7 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				return fmt.Errorf("memory: invalidate %q: %w", name, ErrNotFound)
 			}
 			op.Body = ""
-			if err := logIt(op, old); err != nil {
+			if err := logIt(op, old, srcSess); err != nil {
 				return err
 			}
 		case "delete", "merge-into":
@@ -365,7 +412,7 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				t, sp, name); err != nil {
 				return err
 			}
-			if err := logIt(op, old); err != nil {
+			if err := logIt(op, old, srcSess); err != nil {
 				return err
 			}
 		default:
@@ -470,6 +517,97 @@ func (s *store) Count(ctx context.Context) (int, error) {
 	err = s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM memories WHERE tenant_id=? AND space=? AND invalid_at=0`, t, sp).Scan(&n)
 	return n, err
+}
+
+// touchColumn 用一条 UPDATE ... IN (...) 刷新多个条目的一个时刻列，
+// 不存在的名字自然匹配 0 行（模型传的名字不会造行）。
+func (s *store) touchColumn(ctx context.Context, col string, extra string,
+	names []string, at time.Time) error {
+	t, sp, err := s.keyOf(ctx)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	var clean []any
+	for _, n := range names {
+		n = CleanName(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		clean = append(clean, n)
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	q := `UPDATE memories SET ` + col + `=?` + extra +
+		` WHERE tenant_id=? AND space=? AND name IN (` +
+		strings.TrimSuffix(strings.Repeat("?,", len(clean)), ",") + `)`
+	args := append([]any{at.Unix(), t, sp}, clean...)
+	_, err = s.db.ExecContext(ctx, q, args...)
+	return err
+}
+
+// TouchUsage 记录条目被使用（注入或 memory read）：last_accessed 刷成 now，
+// read=true 时 read_count+1。只更新已存在的行。
+func (s *store) TouchUsage(ctx context.Context, names []string, read bool) error {
+	extra := ""
+	if read {
+		extra = ", read_count=read_count+1"
+	}
+	return s.touchColumn(ctx, "last_accessed", extra, names, time.Now())
+}
+
+// MarkVerified 记录 names 的复验时刻（不论判定 confirm/correct/stale）。
+func (s *store) MarkVerified(ctx context.Context, names []string, at time.Time) error {
+	return s.touchColumn(ctx, "last_verified", "", names, at)
+}
+
+// RecordVerify 落一条复验判定与原文证据（memory_verify），供回放审计。
+func (s *store) RecordVerify(ctx context.Context, v VerifyRecord) error {
+	t, sp, err := s.keyOf(ctx)
+	if err != nil {
+		return err
+	}
+	at := v.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO memory_verify (tenant_id, space, name, verdict, evidence, reason, created_at)
+		 VALUES (?,?,?,?,?,?,?)`,
+		t, sp, v.Name, v.Verdict, v.Evidence, v.Reason, at.Unix())
+	return err
+}
+
+// VerifyLog 返回一条记忆的复验流水（新在前）。
+func (s *store) VerifyLog(ctx context.Context, name string, limit int) ([]VerifyRecord, error) {
+	t, sp, err := s.keyOf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, verdict, evidence, reason, created_at FROM memory_verify
+		 WHERE tenant_id=? AND space=? AND name=? ORDER BY id DESC LIMIT ?`,
+		t, sp, name, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VerifyRecord
+	for rows.Next() {
+		var v VerifyRecord
+		var at int64
+		if err := rows.Scan(&v.ID, &v.Name, &v.Verdict, &v.Evidence, &v.Reason, &at); err != nil {
+			return nil, err
+		}
+		v.At = time.Unix(at, 0)
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 func (s *store) Version(ctx context.Context) (int64, error) {

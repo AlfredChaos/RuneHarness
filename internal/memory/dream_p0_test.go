@@ -123,7 +123,7 @@ func TestDreamSystemContinueOnOversize(t *testing.T) {
 	}
 }
 
-// ── schema v1 → v2：老库升级补 source_msg_id 列，历史行默认 0 ──
+// ── schema v1 → 最新：老库升级补 source_msg_id 列（v2）与使用/复验列（v3） ──
 
 func TestMigrateV1ToV2AddsProvenanceColumn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mem.db")
@@ -170,8 +170,17 @@ func TestMigrateV1ToV2AddsProvenanceColumn(t *testing.T) {
 	}
 	defer st.Close()
 	var v int
-	if err := st.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 3 {
-		t.Fatalf("schema version=%d err=%v, want 3", v, err)
+	if err := st.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("schema version=%d err=%v, want %d", v, err, schemaVersion)
+	}
+	// v4 补使用/复验列与 memory_verify 表。
+	var cols int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('memories')
+		WHERE name IN ('last_accessed','read_count','last_verified')`).Scan(&cols); err != nil || cols != 3 {
+		t.Fatalf("v4 usage columns=%d err=%v, want 3", cols, err)
+	}
+	if _, err := st.db.Exec(`SELECT verdict, evidence FROM memory_verify LIMIT 1`); err != nil {
+		t.Fatalf("memory_verify table missing: %v", err)
 	}
 	hist, err := st.History(ctxFor("t1", "/ws/proj", "s1"), "legacy")
 	if err != nil || len(hist) != 1 || hist[0].SourceMsgID != 0 {
@@ -350,7 +359,7 @@ func TestTidyConflictKeepsBothAndMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if merged := m.tidy(ctx); merged != 0 {
+	if merged, _ := m.tidy(ctx, false); merged != 0 {
 		t.Fatalf("tidy must not count rejected delete as merged, got %d", merged)
 	}
 	// 整理提示词：带元数据，写明 CONFLICT / 旧值日期 / 禁删 / 禁编造。
