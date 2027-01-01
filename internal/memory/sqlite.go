@@ -49,6 +49,8 @@ func Open(path string, prof Profile) (*store, error) {
 	return s, nil
 }
 
+// migrate 在单事务内把库迁到 schemaVersion，且每次加列前检查列是否存在：
+// 中断后重跑幂等，不会因 duplicate column 卡死。
 func (s *store) migrate() error {
 	var v int
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
@@ -57,9 +59,13 @@ func (s *store) migrate() error {
 	if v >= schemaVersion {
 		return nil
 	}
-	if v < 1 {
-		for _, q := range []string{
-			`CREATE TABLE IF NOT EXISTS memories (
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS memories (
 				tenant_id  TEXT NOT NULL,
 				space      TEXT NOT NULL,
 				name       TEXT NOT NULL,
@@ -73,9 +79,9 @@ func (s *store) migrate() error {
 				updated_at INTEGER NOT NULL,
 				PRIMARY KEY (tenant_id, space, name)
 			)`,
-			`CREATE INDEX IF NOT EXISTS idx_memories_space
+		`CREATE INDEX IF NOT EXISTS idx_memories_space
 				ON memories(tenant_id, space, updated_at)`,
-			`CREATE TABLE IF NOT EXISTS memory_log (
+		`CREATE TABLE IF NOT EXISTS memory_log (
 				id         INTEGER PRIMARY KEY AUTOINCREMENT,
 				tenant_id  TEXT NOT NULL,
 				space      TEXT NOT NULL,
@@ -87,46 +93,69 @@ func (s *store) migrate() error {
 				sess       TEXT NOT NULL DEFAULT '',
 				created_at INTEGER NOT NULL
 			)`,
-			`CREATE INDEX IF NOT EXISTS idx_memlog_space
+		`CREATE INDEX IF NOT EXISTS idx_memlog_space
 				ON memory_log(tenant_id, space, id)`,
-			`CREATE TABLE IF NOT EXISTS memory_meta (
+		`CREATE TABLE IF NOT EXISTS memory_meta (
 				tenant_id TEXT NOT NULL,
 				space     TEXT NOT NULL,
 				key       TEXT NOT NULL,
 				value     TEXT NOT NULL DEFAULT '',
 				PRIMARY KEY (tenant_id, space, key)
 			)`,
-		} {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
-			}
-		}
-	}
-	if v < 2 {
-		// v2：memory_log 增来源消息 id（首次写入与每次 supersede 都记），
-		// 供复验 pass 取回原会话行。
-		if _, err := s.db.Exec(
-			`ALTER TABLE memory_log ADD COLUMN source_msg_id INTEGER NOT NULL DEFAULT 0`,
-		); err != nil {
+	} {
+		if _, err := tx.Exec(q); err != nil {
 			return err
 		}
 	}
-	if v < 3 {
-		// v3：软失效（invalidate-not-delete）。forget 只置 invalid_at，行保留，
-		// memory_log 落 op='invalidate'，history 可见、dream 不再看到。
-		for _, q := range []string{
-			`ALTER TABLE memories ADD COLUMN invalid_at INTEGER NOT NULL DEFAULT 0`,
-			`ALTER TABLE memories ADD COLUMN invalidated_reason TEXT NOT NULL DEFAULT ''`,
-		} {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+	// v2：memory_log 增来源消息 id（首次写入与每次 supersede 都记），
+	// 供复验 pass 取回原会话行。
+	if err := addColumnIfMissing(tx, "memory_log", "source_msg_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return nil
+	// v3：软失效（invalidate-not-delete）。forget 只置 invalid_at，行保留，
+	// memory_log 落 op='invalidate'，history 可见、dream 不再看到。
+	for _, c := range [][3]string{
+		{"memories", "invalid_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "invalidated_reason", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := addColumnIfMissing(tx, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// addColumnIfMissing 幂等加列：列已存在就跳过（中断重跑不报 duplicate column）。
+func addColumnIfMissing(tx *sql.Tx, table, col, ddl string) error {
+	ok, err := hasColumn(tx, table, col)
+	if err != nil || ok {
+		return err
+	}
+	_, err = tx.Exec("ALTER TABLE " + table + " ADD COLUMN " + col + " " + ddl)
+	return err
+}
+
+func hasColumn(tx *sql.Tx, table, col string) (bool, error) {
+	rows, err := tx.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == col {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // keyOf 解析 (tenant, space) 写入键：tenant 是隔离边界（ctx 信任根），
@@ -556,8 +585,15 @@ func (s *store) Revert(ctx context.Context, name string, logID int64) error {
 		}}, "revert")
 	}
 	// 目标态是旧 new_body：upsert 回写，revert 流水记 old_body=当前。
-	return s.ApplyOps(ctx, []Op{{
+	// 元数据（type/description/entities/related）以当前行为基线——invalidate
+	// 不删行，forget→revert 因此能完整恢复；只写 body 会把它们归零。
+	op := Op{
 		Kind: "upsert", Name: name, Body: target.NewBody,
 		Reason: fmt.Sprintf("revert to log #%d", target.ID),
-	}}, "revert")
+	}
+	if cur, err := s.Get(ctx, name); err == nil {
+		op.Type, op.Descr = cur.Type, cur.Descr
+		op.Entities, op.Related = cur.Entities, cur.Related
+	}
+	return s.ApplyOps(ctx, []Op{op}, "revert")
 }

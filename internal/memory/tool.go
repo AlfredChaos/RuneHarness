@@ -219,7 +219,8 @@ func (t memTool) propose(ctx context.Context, in toolArgs) (Verdict, error) {
 }
 
 // forget 软失效一条记忆：只置 invalid_at（行保留，history 可见），不物理
-// 删除；作用域由 ctx 的 tenant+space 决定，不能跨空间失效。
+// 删除；作用域由 ctx 的 tenant+space 决定，不能跨空间失效。L0 规则与
+// propose 同级保护：未确认只排队并问一句，confirm=true 必须命中排队确认。
 func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) {
 	name := CleanName(in.Name)
 	if name == "" {
@@ -237,6 +238,17 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) 
 	if reason == "" {
 		reason = "forgotten by user"
 	}
+	if LooksLikeSecret(reason) {
+		return "refused: reason looks like a credential", false, nil
+	}
+	if t.m.isL0(name) && !in.Confirm {
+		t.m.queuePending(ctx, Op{Kind: "invalidate", Name: name, Reason: reason})
+		return fmt.Sprintf("ask: 修改规则《%s》需要你确认，确认吗？"+
+			"（还没失效；用户确认后用 confirm=true 再调用 op=forget）", name), false, nil
+	}
+	if in.Confirm && !t.m.pendingFor(ctx, name, "invalidate") {
+		return "refused: no pending confirmation for " + name + "; ask the user first", false, nil
+	}
 	if err := t.m.store.ApplyOps(ctx, []Op{{
 		Kind: "invalidate", Name: name, Reason: reason,
 	}}, sc.SessionID); err != nil {
@@ -245,6 +257,7 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) 
 		}
 		return "", false, err
 	}
+	t.m.clearPending(ctx, name)
 	t.m.markDirty(sc)
 	return "invalidated: " + name + " (no longer used; kept in history)", false, nil
 }

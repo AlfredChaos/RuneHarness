@@ -268,6 +268,7 @@ func TestForgetSoftInvalidatesAndKeepsHistory(t *testing.T) {
 	tool := m.ChatTool()
 	if err := m.store.ApplyOps(ctx, []Op{{
 		Kind: "upsert", Name: "note", Type: "user", Descr: "笔记", Body: "要忘掉的正文",
+		Entities: []string{"user", "topic"}, Related: []string{"other-note"},
 	}}, "s1"); err != nil {
 		t.Fatal(err)
 	}
@@ -303,13 +304,86 @@ func TestForgetSoftInvalidatesAndKeepsHistory(t *testing.T) {
 	if out := runPropose(t, tool, ctx, `{"op":"forget","name":"note"}`); !strings.Contains(out, "no such memory") {
 		t.Fatalf("second forget: %q", out)
 	}
-	// revert 一步恢复有效状态（仍在 history 里）。
+	// revert 一步恢复有效状态（仍在 history 里），且元数据完整保留。
 	if err := m.store.Revert(ctx, "note", 0); err != nil {
 		t.Fatal(err)
 	}
 	row, _ = m.store.Get(ctx, "note")
 	if row.Invalid() || row.Body != "要忘掉的正文" {
 		t.Fatalf("revert should restore active row: %+v", row)
+	}
+	if row.Type != "user" || row.Descr != "笔记" ||
+		len(row.Entities) != 2 || row.Entities[0] != "user" ||
+		len(row.Related) != 1 || row.Related[0] != "other-note" {
+		t.Fatalf("forget→revert must keep metadata: %+v", row)
+	}
+}
+
+func TestForgetL0RequiresConfirmation(t *testing.T) {
+	seed := func(m *Memory, ctx context.Context) {
+		t.Helper()
+		if err := m.store.ApplyOps(ctx, []Op{{
+			Kind: "upsert", Name: "story-rules", Type: "expression",
+			Descr: "讲故事规则", Body: "旧规则",
+		}}, "s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, ctx := newCompanionMem(t, testSoul)
+	seed(m, ctx)
+	tool := m.ChatTool()
+	// 未确认：只排队并问一句，不失效。
+	out := runPropose(t, tool, ctx,
+		`{"op":"forget","name":"story-rules","reason":"用户说忘掉规则"}`)
+	if !strings.Contains(out, "修改规则《story-rules》需要你确认") {
+		t.Fatalf("L0 forget should ask for confirmation: %q", out)
+	}
+	row, _ := m.store.Get(ctx, "story-rules")
+	if row.Invalid() {
+		t.Fatal("L0 forget must not invalidate without confirmation")
+	}
+	if !m.pendingFor(ctx, "story-rules", "invalidate") {
+		t.Fatal("L0 forget ask must queue an invalidate confirmation")
+	}
+	// 用户确认后带 confirm=true → 失效。
+	out = runPropose(t, tool, ctx,
+		`{"op":"forget","name":"story-rules","reason":"用户确认","confirm":true}`)
+	if !strings.Contains(out, "invalidated: story-rules") {
+		t.Fatalf("confirmed L0 forget: %q", out)
+	}
+	row, _ = m.store.Get(ctx, "story-rules")
+	if !row.Invalid() {
+		t.Fatalf("confirmed L0 forget should invalidate: %+v", row)
+	}
+	if m.hasPending(ctx, "story-rules") {
+		t.Fatal("pending confirmation must clear after confirmed forget")
+	}
+
+	// 无 pending 的 confirm=true 被拒。
+	m2, ctx2 := newCompanionMem(t, testSoul)
+	seed(m2, ctx2)
+	out = runPropose(t, m2.ChatTool(), ctx2,
+		`{"op":"forget","name":"story-rules","confirm":true}`)
+	if !strings.Contains(out, "refused: no pending confirmation") {
+		t.Fatalf("forged L0 forget confirm must be refused: %q", out)
+	}
+	if row2, _ := m2.store.Get(ctx2, "story-rules"); row2.Invalid() {
+		t.Fatalf("forged confirm must not invalidate L0: %+v", row2)
+	}
+
+	// propose 的排队确认不能给 forget 放行（kind 不匹配）。
+	m3, ctx3 := newCompanionMem(t, testSoul)
+	seed(m3, ctx3)
+	runPropose(t, m3.ChatTool(), ctx3,
+		`{"op":"propose","name":"story-rules","type":"expression","description":"讲故事规则",`+
+			`"body":"讲故事规则：新规则","reason":"调整规则"}`)
+	out = runPropose(t, m3.ChatTool(), ctx3,
+		`{"op":"forget","name":"story-rules","confirm":true}`)
+	if !strings.Contains(out, "refused: no pending confirmation") {
+		t.Fatalf("propose pending must not confirm L0 forget: %q", out)
+	}
+	if row3, _ := m3.store.Get(ctx3, "story-rules"); row3.Invalid() {
+		t.Fatalf("L0 forget must not use propose pending: %+v", row3)
 	}
 }
 

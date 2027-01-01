@@ -69,13 +69,32 @@ const pendingPrefix = "propose_pending:"
 
 func pendingKey(name string) string { return pendingPrefix + name }
 
-// hasPending 报告 name 是否有等待用户确认的 propose（confirm=true 的前置）。
+// hasPending 报告 name 是否有等待用户确认的提案（confirm=true 的前置）。
 func (m *Memory) hasPending(ctx context.Context, name string) bool {
+	return m.pendingFor(ctx, name, "")
+}
+
+// pendingFor 报告 name 是否有指定种类（propose / invalidate）的排队确认；
+// confirm=true 必须命中对应种类，propose 的排队不能给 forget 放行。
+func (m *Memory) pendingFor(ctx context.Context, name, kind string) bool {
 	v, err := m.store.Meta(ctx, pendingKey(name))
-	return err == nil && v != ""
+	if err != nil || v == "" {
+		return false
+	}
+	if kind == "" {
+		return true
+	}
+	var p Op
+	if json.Unmarshal([]byte(v), &p) != nil {
+		return false
+	}
+	return p.Kind == kind
 }
 
 func (m *Memory) queuePending(ctx context.Context, p Op) {
+	if p.Kind == "" {
+		p.Kind = "propose"
+	}
 	b, err := json.Marshal(p)
 	if err == nil {
 		err = m.store.SetMeta(ctx, pendingKey(p.Name), string(b))
@@ -89,6 +108,24 @@ func (m *Memory) clearPending(ctx context.Context, name string) {
 	if err := m.store.SetMeta(ctx, pendingKey(name), ""); err != nil {
 		slog.Warn("memory: propose clear failed", "name", name, "err", err)
 	}
+}
+
+// opLooksLikeSecret 扫描会落库的每个字段：正文/描述/理由/实体/关联。
+func opLooksLikeSecret(p Op) bool {
+	if LooksLikeSecret(p.Descr) || LooksLikeSecret(p.Body) || LooksLikeSecret(p.Reason) {
+		return true
+	}
+	for _, e := range p.Entities {
+		if LooksLikeSecret(e) {
+			return true
+		}
+	}
+	for _, r := range p.Related {
+		if LooksLikeSecret(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // adjudicate 拿提案与候选旧条（L0/L1 + related/entities 命中）对比，输出
@@ -118,16 +155,16 @@ func (m *Memory) adjudicate(ctx context.Context, p Op, confirm bool) (Verdict, e
 	if ok, why := capContent(&p); !ok {
 		return reject(why)
 	}
-	if LooksLikeSecret(p.Descr) || LooksLikeSecret(p.Body) {
+	if opLooksLikeSecret(p) {
 		return reject("content looks like a credential")
 	}
 	if isOneOff(p.Descr) || isOneOff(p.Body) {
 		return reject("one-off statement")
 	}
-	if confirm && !m.hasPending(ctx, p.Name) {
+	if confirm && !m.pendingFor(ctx, p.Name, "propose") {
 		return reject("no pending proposal for " + p.Name + "; ask the user first")
 	}
-	confirmed := confirm && m.hasPending(ctx, p.Name)
+	confirmed := confirm && m.pendingFor(ctx, p.Name, "propose")
 
 	// L0 规则（story-rules）改动必须经用户明确确认；未确认只排队并问一句。
 	if m.isL0(p.Name) && !confirmed {
