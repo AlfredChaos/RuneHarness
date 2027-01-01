@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +38,19 @@ type slot struct {
 	pendingAsk *askReq            // 当前挂起的权限确认；nil = 无
 	cancel     context.CancelFunc // 当前轮的取消；nil = 空闲
 	curTurn    string             // 当前轮的 turnID；emit 从这里取归属
-	lastActive time.Time          // 最近一次轮次结束时刻；空闲压缩的静默锚点
+	// curProactive 标记当前在跑的轮次是否主动唤醒轮：CancelProactive 只在
+	// 此时取消，绝不误伤用户轮/cron 轮。
+	curProactive bool
+	// proactiveCancelPending 记录"主动轮已 Submit 认领 busy、但 runTurn 还没
+	// 设好 cancel 时收到撤销"：runTurn 会立刻取消自己，不留撤销窗口。
+	proactiveCancelPending bool
+	lastActive             time.Time // 最近一次轮次结束时刻；空闲压缩的静默锚点
+	// 主动轮事件缓冲：成功前不广播任何事件（turn_start / tool_call /
+	// tool_result / delta / turn_end），成功后按序整体 flush，失败/空输出/
+	// 取消/畸形响应整段丢弃——APP 端完全静默，不出现 thinking、工具行或
+	// 「这一轮没回完」toast。服务端日志与 DB 控制行照常落。
+	evBuffering bool
+	evBuf       []Event
 
 	// 空闲压缩（plan §1.5）：idleRunning 期间用户消息到达即取消，
 	// 与 Interrupt 同路径——压缩不是轮次，不占 busy/queue。
@@ -166,9 +180,26 @@ func (s *slot) runTurn(in TurnInput) {
 	seq := s.turnSeq
 	turnID := fmt.Sprintf("t_%d_%d", seq, time.Now().UnixNano()%100000)
 	turnCtx, cancel := context.WithCancel(scope.WithTurnID(s.slotCtx, turnID))
+	if in.Proactive {
+		// 主动轮：agent 层据此收窄工具白名单并抑制空/失败输出。
+		turnCtx = agent.WithProactiveTurn(turnCtx)
+	}
 	s.cancel = cancel
 	s.curTurn = turnID
+	s.curProactive = in.Proactive
+	cancelNow := in.Proactive && s.proactiveCancelPending
+	s.proactiveCancelPending = false
+	if in.Proactive {
+		s.evBuffering = true
+		s.evBuf = nil
+	}
+	// 轮前快照：主动轮失败/空输出/取消要回滚到隐藏 inject 行写入之前
+	// （连该行一起），绝不能把失败轮的 next（nil）写回槽位历史。
+	beforeTurn := slices.Clone(s.history)
 	s.mu.Unlock()
+	if cancelNow {
+		cancel()
+	}
 
 	started := time.Now()
 	s.emit(Event{Event: EvTurnStart, TurnID: turnID, TurnSeq: seq,
@@ -192,19 +223,42 @@ func (s *slot) runTurn(in TurnInput) {
 		userMsg.Kind = agent.KindInject
 	}
 	sessCtx := scope.WithSession(s.slotCtx, s.sessionID)
-	if _, err := s.manager.store.Append(sessCtx, userMsg); err != nil {
+	userID, err := s.manager.store.Append(sessCtx, userMsg)
+	if err != nil {
 		cancel()
-		s.finishTurn(turnID, seq, started, "error", err)
+		s.finishTurn(turnID, seq, started, "error", err, in.Proactive)
+		if in.Proactive {
+			s.finishProactiveEvents(false)
+			in.notifyProactive(ProactiveResult{})
+		}
 		return
 	}
+	// 本轮发起行身份写进 ctx（权威来源）：wake_note 不再从消息行历史猜
+	// 发起人——崩溃残留与 PreChat 注入会让"最新 user 行"有歧义。
+	initKind := scope.TurnInitiatorMsg
+	if userMsg.Kind == agent.KindInject {
+		initKind = scope.TurnInitiatorInject
+	}
+	turnCtx = scope.WithTurnInitiator(turnCtx, userID, initKind)
 	s.mu.Lock()
 	s.history = append(s.history, userMsg)
+	// 轮前视图快照（已含本轮 user 行）：普通轮失败时恢复到这里，既保住
+	// 既有历史，也不把失败的 next（LLM 报错时是 nil）写回。
+	baseHistory := slices.Clone(s.history)
 	s.mu.Unlock()
 
-	next, err := s.runner(turnCtx, s.history)
-	s.mu.Lock()
-	s.history = next
-	s.mu.Unlock()
+	next, err := s.runner(turnCtx, baseHistory)
+	proactiveOK := false
+	proactiveRes := ProactiveResult{}
+	if in.Proactive {
+		proactiveOK = s.commitProactive(turnID, sessCtx, userID, beforeTurn, baseHistory, next, err)
+		proactiveRes = ProactiveResult{Committed: proactiveOK}
+		if proactiveOK {
+			proactiveRes.Tokens = proactiveTurnTokens(next, len(baseHistory))
+		}
+	} else {
+		s.commitUserTurn(baseHistory, next, err)
+	}
 
 	status := "completed"
 	if err != nil {
@@ -217,11 +271,132 @@ func (s *slot) runTurn(in TurnInput) {
 		}
 	}
 	cancel()
-	s.finishTurn(turnID, seq, started, status, err)
+	s.finishTurn(turnID, seq, started, status, err, in.Proactive)
+	if in.Proactive {
+		// 只有成功产出可见正文的主动轮才把缓冲的事件送达订阅者；失败/空
+		// 输出/取消/畸形响应整段丢弃（turn_end 也不会广播，客户端无 toast）。
+		s.finishProactiveEvents(proactiveOK)
+		// 本轮结果按 turn 精确回传给调用方（wake.Runner）：在 busy 释放之前
+		// 发出，避免全局行号水位被后续用户轮污染。
+		in.notifyProactive(proactiveRes)
+	}
+}
+
+// notifyProactive 把主动轮结果非阻塞发给调用方（缓冲 1；调用方不等则丢弃）。
+func (in TurnInput) notifyProactive(res ProactiveResult) {
+	if !in.Proactive || in.ProactiveDone == nil {
+		return
+	}
+	select {
+	case in.ProactiveDone <- res:
+	default:
+	}
+}
+
+// proactiveTurnTokens 从本轮新增消息（next[start:]）取最终 assistant 的
+// usage 合计（与旧原始行扫描同口径：最后一个带 usage 的可见 assistant 获胜）。
+func proactiveTurnTokens(next []agent.Message, start int) int {
+	if start < 0 {
+		start = 0
+	}
+	tokens := 0
+	for i := start; i < len(next); i++ {
+		m := next[i]
+		if m.Role != agent.RoleAssistant || m.Kind != agent.KindMessage {
+			continue
+		}
+		if u := m.Usage; u != nil {
+			tokens = u.Prompt + u.Completion
+		}
+	}
+	return tokens
+}
+
+// hasVisibleAssistantSince 报告 next 自 start 之后是否追加了可见 assistant
+// 正文（主动轮成功的唯一口径；中间步 preamble 与 thinking 已被清空）。
+func hasVisibleAssistantSince(next []agent.Message, start int) bool {
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(next); i++ {
+		m := next[i]
+		if m.Role == agent.RoleAssistant && m.Kind == agent.KindMessage &&
+			strings.TrimSpace(m.Content) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// commitProactive 落地主动轮结果：只有产出可见 assistant 正文的成功轮才
+// 采用 next（历史留给后续用户轮带入）并返回 true；失败/空输出/取消/畸形
+// 一律回滚——槽位历史恢复到轮前（不含隐藏 inject 行），会话库里本轮写入
+// 的行（inject + 残留 assistant/tool）整段删除并留日志，返回 false（事件
+// 缓冲随之丢弃，客户端完全静默）。wake 侧据此记 wake_log 事件。
+func (s *slot) commitProactive(turnID string, sessCtx context.Context, userID int64, beforeTurn, afterUser, next []agent.Message, err error) bool {
+	if err == nil && hasVisibleAssistantSince(next, len(afterUser)) {
+		s.mu.Lock()
+		s.history = next
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Lock()
+	s.history = beforeTurn
+	s.mu.Unlock()
+	deleted := int64(-1)
+	if rb, ok := s.manager.store.(HistoryRollback); ok && userID > 0 {
+		n, derr := rb.DeleteMessagesFrom(sessCtx, s.sessionID, userID)
+		if derr != nil {
+			slog.Warn("runner: proactive rollback delete failed",
+				"session", s.sessionID, "turn", turnID, "err", derr)
+		} else {
+			deleted = n
+		}
+	}
+	slog.Info("runner: proactive turn rolled back", "session", s.sessionID,
+		"turn", turnID, "rows_deleted", deleted, "err", err)
+	return false
+}
+
+// finishProactiveEvents 结束主动轮事件缓冲：flush=true（成功）按原序送入
+// 账本广播，false（失败/空输出/取消/畸形）整段丢弃。持槽锁 flush 保证
+// 缓冲事件先于后续任何事件进入账本。
+func (s *slot) finishProactiveEvents(flush bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	buf := s.evBuf
+	s.evBuf = nil
+	s.evBuffering = false
+	if !flush {
+		return
+	}
+	for _, ev := range buf {
+		s.ledger.Append(ev)
+	}
+}
+
+// commitUserTurn 落地普通轮结果：成功采用 next；中断与 MaxSteps 保留部分
+// 进度（可续跑）；其它失败（LLM/落库/拦截等）恢复轮前快照，不把失败轮的
+// next 写回槽位历史，否则下一条用户轮的历史只剩新消息。
+func (s *slot) commitUserTurn(base, next []agent.Message, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.history = next
+		return
+	}
+	var ie *agent.InterruptedError
+	var me *agent.MaxStepsError
+	if (errors.As(err, &ie) || errors.As(err, &me)) && next != nil {
+		s.history = next
+		return
+	}
+	s.history = base
 }
 
 // finishTurn 写 turn_end 控制行并广播终局；幂等（重复调用只发一次）。
-func (s *slot) finishTurn(turnID string, seq int, started time.Time, status string, err error) {
+// proactive 轮跳过 OnTurnComplete（主动轮不触发 AI 命名等后置钩子）。
+func (s *slot) finishTurn(turnID string, seq int, started time.Time, status string, err error, proactive bool) {
 	outcome := TurnOutcome{
 		Status:   status,
 		TurnSeq:  seq,
@@ -240,7 +415,20 @@ func (s *slot) finishTurn(turnID string, seq int, started time.Time, status stri
 	}
 	s.mu.Unlock()
 	if err != nil {
-		outcome.Error = err.Error()
+		switch {
+		case proactive:
+			// 主动轮失败静默：原始错误只进服务端日志，turn_end 不下发错误文案。
+			slog.Warn("runner: proactive turn failed",
+				"session", s.sessionID, "turn", turnID, "err", err)
+		case agent.IsProviderError(err):
+			// provider 失败：面客只给通用文案，原始详情只进日志。
+			slog.Warn("runner: provider call failed",
+				"session", s.sessionID, "turn", turnID, "err", err)
+			outcome.ErrorCode = ErrorCodeProvider
+			outcome.Error = ProviderErrorMessage
+		default:
+			outcome.Error = err.Error()
+		}
 	}
 	// 轮次终态落库：agent.Message.Kind=turn_end 控制行，Content 是 outcome JSON。
 	row, rowErr := sessionControlRow(agent.KindTurnEnd, outcome)
@@ -255,12 +443,14 @@ func (s *slot) finishTurn(turnID string, seq int, started time.Time, status stri
 	s.mu.Lock()
 	s.cancel = nil
 	s.curTurn = ""
+	s.curProactive = false
+	s.proactiveCancelPending = false
 	s.lastActive = time.Now()
 	s.mu.Unlock()
 
 	// 成功轮次收尾钩子（AI 命名等后台任务）：异步执行，不阻塞事件流；
 	// 只挑 completed——interrupted/error 的残轮不构成"完整一轮"。
-	if status == "completed" {
+	if status == "completed" && !proactive {
 		if fn := s.manager.OnTurnComplete; fn != nil {
 			key, sid := s.key, s.sessionID
 			go fn(key, sid)
@@ -279,7 +469,8 @@ func sessionControlRow(kind agent.Kind, v any) (agent.Message, error) {
 	return agent.Message{Kind: kind, Content: string(b)}, nil
 }
 
-// emit 是槽位唯一的发射点；补 chat_id/turn_id 后进账本。
+// emit 是槽位唯一的发射点；补 chat_id/turn_id 后进账本。主动轮缓冲期间
+// 事件只进 evBuf（成功才 flush，失败丢弃），不写入账本也不通知订阅者。
 func (s *slot) emit(ev Event) {
 	if ev.ChatID == "" {
 		ev.ChatID = s.key.ChatID
@@ -291,8 +482,13 @@ func (s *slot) emit(ev Event) {
 	if ev.TurnSeq == 0 && ev.TurnID != "" {
 		ev.TurnSeq = s.turnSeq
 	}
-	s.mu.Unlock()
 	ev.At = time.Now().UnixMilli()
+	if s.evBuffering {
+		s.evBuf = append(s.evBuf, ev)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	s.ledger.Append(ev)
 }
 
@@ -364,9 +560,20 @@ func (m *Manager) Submit(ctx context.Context, key ChatKey, in TurnInput) error {
 	if !s.busy {
 		// 空闲：认领 busy 并起链；不经 queue，无起跑竞态。
 		s.busy = true
+		s.curProactive = in.Proactive
+		s.proactiveCancelPending = false
 		s.mu.Unlock()
 		go s.runChain(in)
 		return nil
+	}
+	// 主动唤醒轮只在完全空闲时跑：忙时直接拒绝（不进队列），避免排在用户
+	// 轮之后延迟投递；调用方按 chat_busy 丢弃（宁可沉默）。proactive 不排队
+	// 也保证了 CancelProactive 只需取消当前轮，不必清理队列。
+	if in.Proactive {
+		err := &BusyError{TurnID: s.curTurn, TurnSeq: s.turnSeq,
+			Seq: s.ledger.Latest()}
+		s.mu.Unlock()
+		return err
 	}
 	s.mu.Unlock()
 	// 忙：queue cap=QueueDepth，满即拒（QueueDepth=0 时 unbuffered，
@@ -401,6 +608,33 @@ func (m *Manager) Interrupt(ctx context.Context, key ChatKey) error {
 	})})
 	cancel()
 	return nil
+}
+
+// CancelProactive 取消当前正在跑的主动唤醒轮。只在槽位当前轮确实是主动轮
+// 时取消（主动轮投递超时撤销用）——用户轮/cron 轮绝不会被误伤；空闲槽或
+// 当前跑的是别的轮次时返回 false。不广播 client_cancel 中断事件。
+func (m *Manager) CancelProactive(key ChatKey) bool {
+	m.mu.Lock()
+	s, ok := m.slots[key]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	proactive, cancel := s.curProactive, s.cancel
+	if !proactive {
+		s.mu.Unlock()
+		return false
+	}
+	if cancel == nil {
+		// runTurn 尚未建好 ctx：留下撤销标记，runTurn 一开始就自我取消。
+		s.proactiveCancelPending = true
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	cancel()
+	return true
 }
 
 // Answer 把客户端的权限应答路由到当前挂起的 ask；ask_id 不匹配时拒绝。
@@ -489,6 +723,29 @@ func (m *Manager) SubscribeLive(ctx context.Context, key ChatKey) (<-chan Event,
 		}
 	}()
 	return out, latest, nil
+}
+
+// ActiveChat 报告该 (tenant, channel, chat_id) 下是否有任一槽位在跑或排队。
+// 主动唤醒的活跃对话保护用它：调用方只有 chat 级身份（wake intent 不
+// 依赖完整 ChatKey 的 SubjectID 对齐），不能因 key 字段差异漏判忙碌。
+func (m *Manager) ActiveChat(tenant, channel, chatID string) bool {
+	m.mu.Lock()
+	slots := make([]*slot, 0, len(m.slots))
+	for k, s := range m.slots {
+		if k.TenantID == tenant && k.Channel == channel && k.ChatID == chatID {
+			slots = append(slots, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range slots {
+		s.mu.Lock()
+		busy := s.busy
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
 }
 
 // Active 报告该 chat 是否有在跑或排队的轮次（给 GET /v1/chats 列表用）。

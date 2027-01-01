@@ -2,8 +2,10 @@ package cron
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +23,46 @@ func tempStore(t *testing.T) (*Store, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "cron_tasks.json")
 	return Open(path), path
+}
+
+// cron_create 的 origin 参数：默认（用户提醒）不写 origin 字段，落盘契约
+// 与旧文件逐位一致；origin=self（模型自建）持久化并回读；非法值拒绝。
+func TestCronCreateOrigin(t *testing.T) {
+	s, path := tempStore(t)
+	ctx := scopedCtx(testWorkspace)
+	out, err := CreateTool{S: s}.Run(ctx, json.RawMessage(
+		`{"cron":"0 8 * * *","prompt":"叫我起床","durable":true}`))
+	if err != nil || !strings.Contains(out, "scheduled") {
+		t.Fatalf("default create: out=%q err=%v", out, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "origin") {
+		t.Fatalf("default user reminder must not write origin field:\n%s", raw)
+	}
+	if _, err := (CreateTool{S: s}).Run(ctx, json.RawMessage(
+		`{"cron":"0 9 * * *","prompt":"我自己想聊","durable":true,"origin":"self"}`)); err != nil {
+		t.Fatalf("origin=self create: %v", err)
+	}
+	found := false
+	for _, tk := range s.FileTasks(ctx) {
+		if tk.Origin == OriginSelf {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("origin=self not persisted: %+v", s.FileTasks(ctx))
+	}
+	raw, _ = os.ReadFile(path)
+	if !strings.Contains(string(raw), `"origin": "self"`) {
+		t.Fatalf("file missing origin field:\n%s", raw)
+	}
+	if _, err := (CreateTool{S: s}).Run(ctx, json.RawMessage(
+		`{"cron":"0 9 * * *","prompt":"x","origin":"weird"}`)); err == nil {
+		t.Fatal("invalid origin must be rejected")
+	}
 }
 
 func TestStoreAddSessionOnly(t *testing.T) {

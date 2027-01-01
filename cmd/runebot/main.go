@@ -42,6 +42,7 @@ import (
 	"runeharness/internal/session/sqlite"
 	"runeharness/internal/skill"
 	"runeharness/internal/tools"
+	"runeharness/internal/wake"
 
 	// 容器运行时（alpine）没有 zoneinfo，time.LoadLocation 对任何命名时区
 	// 都报 invalid（cron_create tz 参数实测踩中）；嵌入 tzdata 一劳永逸。
@@ -127,25 +128,51 @@ func main() {
 		env.Skills = skill.Catalog(skill.Scan(filepath.Join(home, ".agents", "skills")))
 	}
 
+	// 主动唤醒（#28）默认关闭；打开后在同一 sessions.db 建 wake 表，并经
+	// cron 调度器 tick（属主锁内）评估到期意图。打开失败降级为关闭。
+	var wakeStore *wake.Store
+	var wakeLimits wake.Limits
+	if cfg.Proactive {
+		wakeLimits = wake.LimitsFromEnv()
+		ws, werr := wake.Open(dbPath)
+		if werr != nil {
+			slog.Warn("proactive disabled: open wake store failed", "err", werr)
+		} else {
+			wakeStore = ws
+			defer ws.Close()
+		}
+	}
 	// cron 持久化任务随 workspace；属主锁同 CLI 语义。到点后由 CronRunner
 	// 拉起一轮 agent，结果写入对应 chat。notify outbox 不再写 cron 事件。
 	cronStore := cron.Open(filepath.Join(filepath.Dir(dbPath), "cron_tasks.json"))
 	var cronSched *cron.Scheduler
 	var cronRun *runner.CronRunner
+	var wakeEval *wake.Evaluator
+	var wakeRun *wake.Runner
 	if cfg.Cron && cronStore != nil {
 		// 调度器以部署唯一租户 + 进程 workspace 看任务（FileTasks/Remove
 		// 都按 scope 过滤），与 durable 任务落盘打标一致才能点火/焚毁。
 		// 调度器跑在 system scope：枚举全租户任务，点火时按任务自带
 		// tenant 路由到对应 chat；fallbackTenant 只用于任务缺 tenant 的遗留数据。
 		cronCtx := scope.WithScope(context.Background(), gwScope)
-		cronSched = cron.NewScheduler(cronStore, cronCtx, cron.Config{
+		cronCfg := cron.Config{
 			LockPath: filepath.Join(filepath.Dir(dbPath), cron.LockFileName(wd)),
 			OnFire: cronFireHandler(func(cron.Event) {
 				if cronRun != nil {
 					cronRun.Kick()
 				}
 			}),
-		})
+		}
+		if wakeStore != nil {
+			// 主动唤醒评估挂在属主 tick 上（节流在 Evaluator.Tick 内）。
+			// 关闭时 OnTick 为 nil，调度器行为与之前逐位一致。
+			cronCfg.OnTick = func(now time.Time) {
+				if wakeEval != nil {
+					wakeEval.Tick(now)
+				}
+			}
+		}
+		cronSched = cron.NewScheduler(cronStore, cronCtx, cronCfg)
 	}
 
 	// 记忆层：dream 提取可换轻量模型，默认复用主模型。
@@ -184,7 +211,14 @@ func main() {
 	// bot 工具面（issue #14）：只保留只读 memory、cron 三件套与
 	// get_current_time；run_command/文件读写/后台任务/compact/子代理/todo
 	// 不进 bot，运维能力留给独立的 admin bot。
-	registry := tools.NewRegistry(botTools(mem, cronStore)...)
+	// 主动唤醒打开且 cron 调度可用时额外注册 wake_note：默认关闭不注册；
+	// RUNE_PROACTIVE=1 但 RUNE_CRON=0 时没有评估器，意图永远不会被评估，
+	// 也不注册（与 wakeRun 创建条件一致）。
+	botToolSet := botTools(mem, cronStore)
+	if wakeStore != nil && cronSched != nil {
+		botToolSet = append(botToolSet, wake.NoteTool{S: wakeStore, Limits: wakeLimits})
+	}
+	registry := tools.NewRegistry(botToolSet...)
 
 	// bot 工具全部在 safe 名单；ask 回调仍由 slot 提供兜底（runner 路由到
 	// 客户端），名单外的调用一律弹确认。
@@ -210,6 +244,7 @@ func main() {
 		"soul", soulInfo(),
 		"tools", toolNames(registry),
 		"auto_compact", cfg.AutoCompact,
+		"proactive", cfg.Proactive,
 	)
 
 	// AI 命名（ALF-130）：成功轮次结束后异步生成 ≤12 字标题写回 sessions.title。
@@ -299,6 +334,12 @@ func main() {
 			if env.MemoryGuide == "" && mem != nil {
 				env.MemoryGuide = mem.ChatGuide()
 			}
+			// 主动轮 system 的记忆说明用只读口径（配合 proactiveEnv 收窄的
+			// 工具清单）：主动轮 schema 层只放开 read/list/about/history。
+			proactiveGuide := ""
+			if mem != nil {
+				proactiveGuide = mem.ReadOnlyGuide()
+			}
 			// 记忆常驻：每轮比对 memory_log 版本，变了才用 Render 的新块
 			// 重建 system——dream 写完规则下一轮生效，位置固定在最前。
 			// 分层路由（L0 必达 / L1 pinned / L2 索引）在 memory.renderInject，
@@ -307,26 +348,34 @@ func main() {
 			// 避免本槽记忆泄漏到别的 chat 的 system。
 			var mu sync.Mutex
 			sysVer := int64(-1)
-			var sys agent.Message
-			rebuild := func(ctx context.Context) agent.Message {
+			var sys, sysProactive agent.Message
+			rebuild := func(ctx context.Context, proactive bool) agent.Message {
 				mu.Lock()
 				defer mu.Unlock()
+				pick := func() agent.Message {
+					if proactive {
+						return sysProactive
+					}
+					return sys
+				}
 				first := sys.Role == ""
 				if first {
 					sys = agent.Message{Role: agent.RoleSystem, Content: prompt.BuildBot(env)}
+					sysProactive = agent.Message{Role: agent.RoleSystem,
+						Content: prompt.BuildBot(proactiveEnv(env, proactiveGuide))}
 				}
 				if mem == nil {
-					return sys
+					return pick()
 				}
 				v, err := mem.Version(ctx)
 				if err != nil || v == sysVer {
-					return sys
+					return pick()
 				}
 				// RenderForSystem：块真进 system 才记使用信号（Render 是只读预览）。
 				r, err := mem.RenderForSystem(ctx)
 				if err != nil {
 					slog.Warn("memory render failed", "err", err)
-					return sys
+					return pick()
 				}
 				slotEnv := env
 				slotEnv.MemoryBody = r.Text
@@ -346,8 +395,10 @@ func main() {
 					"version", r.Version, "reason", reason)
 				sysVer = v
 				sys = agent.Message{Role: agent.RoleSystem, Content: prompt.BuildBot(slotEnv)}
+				sysProactive = agent.Message{Role: agent.RoleSystem,
+					Content: prompt.BuildBot(proactiveEnv(slotEnv, proactiveGuide))}
 				warnPostBudget(comp.Config(), sys.Content)
-				return sys
+				return pick()
 			}
 			return runner.TurnRunner(func(turnCtx context.Context, history []agent.Message) ([]agent.Message, error) {
 				// slot 会把上一轮返回的历史原样回传：剥掉旧的 sys 再挂，保证恰好一份。
@@ -365,13 +416,30 @@ func main() {
 						history[n-1].Content = replace
 					}
 				}
-				return tr(turnCtx, append([]agent.Message{rebuild(turnCtx)}, history...))
+				return tr(turnCtx, append([]agent.Message{rebuild(turnCtx, agent.IsProactiveTurn(turnCtx))}, history...))
 			}), nil
 		},
 	}, store, store)
 
+	// 主动唤醒投递侧：评估器只认领并排进调度器 pending 队列；投递侧在
+	// WakeHandler 里复查硬过滤 → gate → GO 才 Submit(Hidden:true)。
+	if wakeStore != nil && cronSched != nil {
+		var memSrc wake.MemorySource
+		if mem != nil {
+			memSrc = mem
+		}
+		wakeRun = wake.NewRunner(wakeStore, mgr, store, memSrc, model, wakeLimits, wake.RunnerConfig{
+			Channel: "bear", Workspace: wd,
+		})
+		wakeEval = wake.NewEvaluator(wakeStore, wakeLimits, "bear",
+			func(tenant, chatID string) bool { return mgr.ActiveChat(tenant, "bear", chatID) },
+			func(id string) { cronSched.Enqueue(cron.Event{WakeID: id}) })
+	} else if cfg.Proactive && wakeStore != nil {
+		slog.Warn("proactive disabled: cron scheduler is off (RUNE_CRON=0)")
+	}
+
 	if cronSched != nil {
-		cronRun = runner.NewCronRunner(mgr, cronSched, store, runner.CronRunnerConfig{
+		cronRunCfg := runner.CronRunnerConfig{
 			Channel:        "bear",
 			FallbackTenant: fallbackTenant,
 			ListChats: func(tenant string) []runner.ChatKey {
@@ -393,7 +461,41 @@ func main() {
 				}
 				return out
 			},
-		})
+		}
+		if wakeRun != nil {
+			cronRunCfg.WakeHandler = wakeRun.Handle
+			// 绑定到 session id：退避记账要对比"最后一次主动触达之后用户是否
+			// 真的说过话"，LastRealUserMessage 按会话查询。
+			sessionFor := func(key runner.ChatKey) string {
+				sctx := scope.WithScope(context.Background(), scope.Scope{
+					TenantID: key.TenantID, Workspace: wd,
+				})
+				if s, err := store.GetBinding(sctx, key.TenantID, key.Channel, key.ChatID); err == nil {
+					return s
+				}
+				return ""
+			}
+			// 模型自建的 cron（origin=self）计入主动配额：成功送达后记一条
+			// sent 到 wake_log 并推进未回复退避（与 wake 发送同一套记账），
+			// 后续 wake intent 的每日上限/最小间隔会把它算进去。
+			// 用户明确要求的提醒（默认 origin）不记。
+			cronRunCfg.OnDelivered = func(key runner.ChatKey, ev cron.Event) {
+				if _, err := wake.RecordCronDelivery(context.Background(), wakeStore,
+					key.TenantID, key.ChatID, sessionFor(key), ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
+					slog.Warn("wake: log self cron send failed", "task", ev.Task.ID, "err", err)
+				}
+			}
+			// 模型自建 cron 投递失败/空输出：失败说明是可见主动触达，推进
+			// 未回复退避并记录为一次主动触达（用户明确要求的提醒不占额度也
+			// 不推进）。
+			cronRunCfg.OnDeliveryFailed = func(key runner.ChatKey, ev cron.Event) {
+				if _, err := wake.RecordCronFailure(context.Background(), wakeStore,
+					key.TenantID, key.ChatID, sessionFor(key), ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
+					slog.Warn("wake: record self cron failure failed", "task", ev.Task.ID, "err", err)
+				}
+			}
+		}
+		cronRun = runner.NewCronRunner(mgr, cronSched, store, cronRunCfg)
 		go cronRun.Run(context.Background())
 		go cronSched.Run(context.Background())
 	}
@@ -438,6 +540,19 @@ func main() {
 	if mem != nil && cfg.MemoryDream {
 		mem.DreamOnExit(scope.WithScope(context.Background(), gwScope))
 	}
+}
+
+// proactiveEnv 返回主动唤醒轮使用的 system 环境：工具清单只列主动轮白名单
+// （get_current_time + 只读 memory；memory 的 schema 描述同样裁成只读 op），
+// 记忆说明换成只读口径。主动轮 tool schema 在 agent 层已收窄，system 文案
+// 必须与之一致，不能把 cron/写记忆等不可用工具列给模型。
+func proactiveEnv(env prompt.Env, readOnlyGuide string) prompt.Env {
+	out := env
+	out.Tools = agent.ProactiveSpecs(env.Tools)
+	if readOnlyGuide != "" {
+		out.MemoryGuide = readOnlyGuide
+	}
+	return out
 }
 
 // botTools 是 bot 暴露给模型的完整工具面：get_current_time、cron 三件套

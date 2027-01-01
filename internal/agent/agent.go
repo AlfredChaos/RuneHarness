@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"runeharness/internal/tools"
@@ -243,6 +244,27 @@ func (e *ContextLengthError) Is(target error) bool {
 	return target == ErrContextLength
 }
 
+// ProviderError 标记 LLM provider 调用失败（HTTP/网络/额度/超时/空响应等）：
+// llm 适配器用它包装端点错误，runner 据此给普通用户轮返回面客的通用错误
+// 文案（原始详情只进服务端日志），主动轮则保持静默。其它错误（落库失败、
+// 压缩失败、hook 拦截等）不包成 ProviderError，保持各自既有行为。
+type ProviderError struct{ Err error }
+
+func (e *ProviderError) Error() string {
+	if e == nil || e.Err == nil {
+		return "llm provider error"
+	}
+	return e.Err.Error()
+}
+
+func (e *ProviderError) Unwrap() error { return e.Err }
+
+// IsProviderError 报告 err 链上是否有 *ProviderError。
+func IsProviderError(err error) bool {
+	var pe *ProviderError
+	return errors.As(err, &pe)
+}
+
 func New(llm LLM, registry *tools.Registry, maxSteps int) *Agent {
 	return &Agent{llm: llm, registry: registry, maxSteps: maxSteps}
 }
@@ -281,32 +303,45 @@ func (e *InterruptedError) Error() string { return "interrupted" }
 // 其中中断时未执行的 tool_calls 已补占位结果，两者都可用于续跑。
 func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 	turn := newTurnBudget()
+	proactive := IsProactiveTurn(ctx)
 	for step := 0; step < a.maxSteps; step++ {
-		// 每次调用 LLM 前过 PreChat hook：返回非空则注入为 user 消息
-		//（如 todo nag reminder）。
-		if inject := a.Hooks.TriggerPreChat(ctx, history); inject != "" {
-			msg := Message{Role: RoleUser, Kind: KindInject, Content: inject}
-			if err := a.push(ctx, &history, msg); err != nil {
-				return history, err
-			}
-			a.inject(msg)
+		// 主动轮被取消（如超时撤销）后立刻退出：不再发起调用、不落任何消息。
+		if proactive && ctx.Err() != nil {
+			return history, &InterruptedError{}
 		}
-		// 压缩挂点：Chat 前按阈值卸载 / 摘要（plan §4.3–4.5）。
-		if a.Compactor != nil {
-			next, err := a.Compactor.Maintain(ctx, history)
-			if err != nil {
-				if ctx.Err() != nil {
-					return history, &InterruptedError{}
+		// 每次调用 LLM 前过 PreChat hook：返回非空则注入为 user 消息
+		//（如 todo nag reminder）。主动轮跳过 PreChat 注入（todo nag / 压缩
+		// 提醒 / bg 通知都不该混进主动搭话）——主动轮不是上下文维护轮。
+		if !proactive {
+			if inject := a.Hooks.TriggerPreChat(ctx, history); inject != "" {
+				msg := Message{Role: RoleUser, Kind: KindInject, Content: inject}
+				if err := a.push(ctx, &history, msg); err != nil {
+					return history, err
 				}
-				return history, err
+				a.inject(msg)
 			}
-			history = next
+			// 压缩挂点：Chat 前按阈值卸载 / 摘要（plan §4.3–4.5）。
+			if a.Compactor != nil {
+				next, err := a.Compactor.Maintain(ctx, history)
+				if err != nil {
+					if ctx.Err() != nil {
+						return history, &InterruptedError{}
+					}
+					return history, err
+				}
+				history = next
+			}
 		}
 		specs := turn.specs(a.registry)
+		if proactive {
+			specs = ProactiveSpecs(specs)
+		}
 		resp, err := a.chat(ctx, history, specs)
 		// 上下文超限：做一次 reactive 压缩后重试一次；仍失败就上抛——
-		// 压过一遍还超限，再压也不会更小（plan §4.6）。
-		if err != nil && errors.Is(err, ErrContextLength) && a.Compactor != nil && ctx.Err() == nil {
+		// 压过一遍还超限，再压也不会更小（plan §4.6）。主动轮不触发压缩
+		//（宁可沉默，留给用户轮/idle 通道处理）。
+		if err != nil && errors.Is(err, ErrContextLength) && a.Compactor != nil &&
+			ctx.Err() == nil && !proactive {
 			// 报文里若带真实窗口上限，钳小有效窗口——配置或模型表
 			// 高估时自愈（钳过的窗口持久化在 session_state）。
 			var cle *ContextLengthError
@@ -353,10 +388,51 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			return nil, err
 		}
 		msg := resp.Message
+		// 主动轮静默口径：模型无视 ctx 取消仍返回响应时不落库、不进历史——
+		// 取消后绝不能让消息在超时记账之后变可见。
+		if proactive && ctx.Err() != nil {
+			return history, &InterruptedError{}
+		}
+		// finish_reason 是权威终止信号：先校验再落库——失败路径不得留下任何
+		// 带 content/thinking 的 assistant 行（finish_reason=tool_calls 但
+		// tool_calls 为空、length/content_filter 等异常终止都属失败路径）。
+		hasCalls := len(msg.ToolCalls) > 0
+		switch resp.FinishReason {
+		case FinishReasonToolCalls:
+			if !hasCalls {
+				return nil, errors.New("finish_reason=tool_calls but no tool calls in message")
+			}
+		case FinishReasonStop, "":
+			// 正常终止；部分兼容端点漏标 finish_reason 时以实际 tool_calls 为准
+		default:
+			// "length" = 输出被截断；"content_filter" = 内容被过滤等异常终止
+			// TODO(recovery): length 走截断恢复而非报错——先放大 max_tokens
+			// 重发同一请求（不追加截断输出），仍截断才把截断内容落历史并
+			// 注入续写提示（CC 原文："Resume directly — no apology, no
+			// recap"），续写上限 ~3 次。前置条件：Chat 需支持每轮可调
+			// max_tokens，目前 LLM 接口未暴露该参数。
+			return nil, fmt.Errorf("model stopped abnormally: finish_reason=%q", resp.FinishReason)
+		}
+		if proactive {
+			// 空输出（无工具调用且正文空白）不落库、不进历史：主动唤醒失败
+			// 必须静默，不能像 cron 那样写"定时任务失败"说明。
+			if !hasCalls && strings.TrimSpace(msg.Content) == "" {
+				return history, nil
+			}
+			// thinking 不落库（历史接口会下发 thinking）；中间步（带
+			// tool_calls）的 preamble 文本也不落库：主动轮只允许最终那一条
+			// 消息可见，否则空输出/失败时用户只看到半句话。
+			msg.Thinking = ""
+			if hasCalls && strings.TrimSpace(msg.Content) != "" {
+				msg.Content = ""
+			}
+		}
 		// 本批执行用原始参数（截断后的索引参数不可执行）；落库与后续发送形态
 		// 用源头截断后的参数。
 		execCalls := msg.ToolCalls
-		if a.Compactor != nil && len(msg.ToolCalls) > 0 {
+		// 主动轮跳过压缩维护：OffloadArgs 会写 session blob 并改写落库参数，
+		// 主动轮不允许产生这类副作用（与跳过 Maintain/Compact 同口径）。
+		if !proactive && a.Compactor != nil && len(msg.ToolCalls) > 0 {
 			shrunk, err := a.Compactor.OffloadArgs(context.WithoutCancel(ctx), msg.ToolCalls)
 			if err != nil {
 				return history, err
@@ -367,37 +443,24 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			return history, err
 		}
 
-		// finish_reason 是模型给出的权威终止信号
-		switch resp.FinishReason {
-		case FinishReasonToolCalls:
-			// 模型请求调用工具，继续循环
-		case FinishReasonStop, "":
-			if len(msg.ToolCalls) == 0 {
-				// 退出前过 Stop hook：返回非空则注入为 user 消息强制续跑，
-				// 续跑消耗 maxSteps 预算，防止 hook 造成无限循环。
-				if force := a.Hooks.TriggerStop(ctx, history); force != "" {
-					msg := Message{Role: RoleUser, Kind: KindInject, Content: force}
-					if err := a.push(ctx, &history, msg); err != nil {
-						return history, err
-					}
-					a.inject(msg)
-					continue
+		if !hasCalls {
+			// 退出前过 Stop hook：返回非空则注入为 user 消息强制续跑，
+			// 续跑消耗 maxSteps 预算，防止 hook 造成无限循环。
+			if force := a.Hooks.TriggerStop(ctx, history); force != "" {
+				msg := Message{Role: RoleUser, Kind: KindInject, Content: force}
+				if err := a.push(ctx, &history, msg); err != nil {
+					return history, err
 				}
-				return history, nil
+				a.inject(msg)
+				continue
 			}
-			// 部分兼容端点漏标 finish_reason，以实际 tool_calls 为准继续执行
-		default:
-			// "length" = 输出被截断；"content_filter" = 内容被过滤等异常终止
-			// TODO(recovery): length 走截断恢复而非报错——先放大 max_tokens
-			// 重发同一请求（不追加截断输出），仍截断才把截断内容落历史并
-			// 注入续写提示（CC 原文："Resume directly — no apology, no
-			// recap"），续写上限 ~3 次。前置条件：Chat 需支持每轮可调
-			// max_tokens，目前 LLM 接口未暴露该参数。
-			return nil, fmt.Errorf("model stopped abnormally: finish_reason=%q", resp.FinishReason)
-		}
-
-		if len(msg.ToolCalls) == 0 {
-			return nil, errors.New("finish_reason=tool_calls but no tool calls in message")
+			// 主动轮最终确认成功（已过 finish 校验、正文非空、已落库）后
+			// 才一次性交付可见正文：此前的流式 delta 全部被抑制，失败/空
+			// 输出/取消/畸形响应因此没有任何可见输出。
+			if proactive {
+				a.emitFinal(msg)
+			}
+			return history, nil
 		}
 
 		// 注入历史快照（不含刚追加的 assistant 消息）；clone 切断与
@@ -435,7 +498,10 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				results = append(results, Message{Role: RoleTool, ToolCallID: tc.ID, Content: reject, IsError: true})
 				continue
 			}
-			if tc.Name == CompactToolName && a.Compactor != nil {
+			// 主动轮把 compact 也按非白名单拒绝：白名单判定在更下方，若不
+			// 提前挡住，模型凭空点名 compact 会绕过白名单走 compactByModel
+			// 触发压缩写入（摘要/session_state 改写）。
+			if !proactive && tc.Name == CompactToolName && a.Compactor != nil {
 				if compactCall == nil {
 					compactCall = &execCalls[i]
 					continue
@@ -449,14 +515,23 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			var result string
 			var isErr, blocked bool
 			var dur time.Duration
+			// 主动轮工具白名单先于权限 hook 硬拒绝：即使模型绕过 schema 点名
+			// 写工具，也不会执行（不写记忆、不建 cron、不跑命令）。
+			blockReason := ""
+			if IsProactiveTurn(toolCtx) && !proactiveToolAllowed(tc.Name, tc.Arguments) {
+				blockReason = "error: tool not allowed in proactive turn: " + tc.Name
+			}
 			// PreToolUse hook 返回非空原因即阻止本次调用，原因直接回填给模型；
 			// 被阻止的调用不触发 PostToolUse。
-			if reason := a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
-				Call:  tc,
-				Index: i,
-				Batch: execCalls,
-			}); reason != "" {
-				result, isErr, blocked = reason, true, true
+			if blockReason == "" {
+				blockReason = a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
+					Call:  tc,
+					Index: i,
+					Batch: execCalls,
+				})
+			}
+			if blockReason != "" {
+				result, isErr, blocked = blockReason, true, true
 			} else {
 				start := time.Now()
 				res := a.registry.Call(toolCtx, tc.Name, tc.Arguments)
@@ -486,8 +561,10 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				Content: "error: execution interrupted", IsError: true})
 			compactCall = nil
 		}
-		if a.Compactor != nil {
-			// 规范化写 blob 属于"已发生事实"的持久化，不随中断取消。
+		// 主动轮跳过 Backfill（会写 session blob / 改写入库结果），只保留原始
+		// 工具结果进入历史；普通轮行为不变（写 blob 属于已发生事实的持久化，
+		// 不随中断取消）。
+		if !proactive && a.Compactor != nil {
 			var err error
 			if results, err = a.Compactor.Backfill(context.WithoutCancel(ctx), calls, results); err != nil {
 				return history, err
@@ -519,7 +596,14 @@ func (a *Agent) chat(ctx context.Context, history []Message, specs []tools.Spec)
 	if a.Decorate != nil {
 		view = a.Decorate(ctx, history)
 	}
-	resp, err := a.llm.Chat(ctx, view, specs, a.OnPartial)
+	// 主动轮不把流式快照交给 LLM：失败/空输出/取消/畸形响应不得泄漏任何
+	// 可见文本或 thinking delta；成功的最终消息由 Run 在确认落库后一次性
+	// 交付（emitFinal）。普通用户轮保持原样实时流式。
+	var onPartial func(Partial)
+	if !IsProactiveTurn(ctx) {
+		onPartial = a.OnPartial
+	}
+	resp, err := a.llm.Chat(ctx, view, specs, onPartial)
 	if a.Requests == nil {
 		return resp, err
 	}
@@ -566,6 +650,15 @@ func (a *Agent) reportResult(r ToolResult) {
 	if a.OnToolResult != nil {
 		a.OnToolResult(r)
 	}
+}
+
+// emitFinal 交付主动轮成功后的唯一可见快照：只带确认过的正文，不带
+// thinking（主动轮 thinking 不落库，也不经 delta 下发）。
+func (a *Agent) emitFinal(msg Message) {
+	if a.OnPartial == nil {
+		return
+	}
+	a.OnPartial(Partial{Content: msg.Content})
 }
 
 // push 追加一条消息到 history 并落库，把分配的行 id 写回消息。

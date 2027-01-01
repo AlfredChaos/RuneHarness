@@ -2,6 +2,27 @@ package config
 
 import "testing"
 
+// RUNE_PROACTIVE 默认关闭（关闭时行为与没有主动唤醒完全一致），显式开启才为 true。
+func TestProactiveFlagDefaultOff(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_MODEL", "gpt-4o-mini")
+	t.Setenv("RUNE_PROACTIVE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proactive {
+		t.Fatal("RUNE_PROACTIVE must default to off")
+	}
+	for _, v := range []string{"1", "true", "on", "yes"} {
+		t.Setenv("RUNE_PROACTIVE", v)
+		cfg, err := Load()
+		if err != nil || !cfg.Proactive {
+			t.Fatalf("RUNE_PROACTIVE=%s: proactive=%v err=%v", v, cfg.Proactive, err)
+		}
+	}
+}
+
 // 工作窗口解析：显式覆盖 > 模型表前缀（最长匹配优先）> 200K 回落。
 func TestContextWindowResolution(t *testing.T) {
 	cases := []struct {

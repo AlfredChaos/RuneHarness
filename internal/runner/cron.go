@@ -27,6 +27,15 @@ type CronRunnerConfig struct {
 	FallbackTenant string
 	// ListChats 返回该租户已有会话，按最近活跃排序；任务没带 ChatID 时取第一条。
 	ListChats func(tenant string) []ChatKey
+	// WakeHandler 处理主动唤醒候选事件（Event.WakeID 非空）：与定时任务
+	// 共用调度队列与投递循环，但走独立的主动 Handle（静默失败、不写说明）。
+	WakeHandler func(ctx context.Context, ev cron.Event) error
+	// OnDelivered 在定时任务成功产出 assistant 回复后回调（模型自建 cron
+	// 计入主动配额的记账点）；nil 可。
+	OnDelivered func(key ChatKey, ev cron.Event)
+	// OnDeliveryFailed 在定时任务投递失败/空输出（已补可见说明）后回调；
+	// 模型自建 cron 据此推进未回复退避（失败说明也算一次主动触达）；nil 可。
+	OnDeliveryFailed func(key ChatKey, ev cron.Event)
 }
 
 // CronRunner 把调度器到点事件变成对应 chat 上的一轮 agent 执行。
@@ -103,6 +112,13 @@ func (c *CronRunner) Handle(ctx context.Context, ev cron.Event) error {
 	if c == nil || c.mgr == nil {
 		return fmt.Errorf("cron runner: not configured")
 	}
+	if ev.WakeID != "" {
+		if c.cfg.WakeHandler == nil {
+			slog.Warn("cron: wake event without handler", "intent", ev.WakeID)
+			return nil
+		}
+		return c.cfg.WakeHandler(ctx, ev)
+	}
 	key := c.resolve(ctx, ev)
 	if err := c.waitIdle(ctx, key); err != nil {
 		return err
@@ -118,16 +134,30 @@ func (c *CronRunner) Handle(ctx context.Context, ev cron.Event) error {
 		if ctx.Err() != nil {
 			return err
 		}
+		c.deliveryFailed(key, ev)
 		return nil
 	}
 	if c.lastTurnFailed(key) {
 		c.writeNotice(ctx, key, cronFailNotice)
+		c.deliveryFailed(key, ev)
 		return nil
 	}
 	if !c.hasAssistantReply(ctx, key, before) {
 		c.writeNotice(ctx, key, cronEmptyNotice)
+		c.deliveryFailed(key, ev)
+		return nil
+	}
+	if c.cfg.OnDelivered != nil {
+		c.cfg.OnDelivered(key, ev)
 	}
 	return nil
+}
+
+// deliveryFailed 通知投递失败（自我 cron 推进退避等）；未装配回调时无操作。
+func (c *CronRunner) deliveryFailed(key ChatKey, ev cron.Event) {
+	if c.cfg.OnDeliveryFailed != nil {
+		c.cfg.OnDeliveryFailed(key, ev)
+	}
 }
 
 func (c *CronRunner) resolve(ctx context.Context, ev cron.Event) ChatKey {

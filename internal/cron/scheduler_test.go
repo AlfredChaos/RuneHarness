@@ -379,6 +379,54 @@ func TestSchedulerOneShotBurnFailureParks(t *testing.T) {
 	}
 }
 
+// OnTick 只在属主进程调用：主动唤醒评估挂在这里，复用属主锁防多进程双火。
+func TestSchedulerOnTickOwnerOnly(t *testing.T) {
+	s, _ := tempStore(t)
+	lock := filepath.Join(t.TempDir(), "sched.lock")
+	now := time.Date(2024, 6, 3, 10, 0, 0, 0, time.UTC)
+	var ticks1, ticks2 []time.Time
+	sc1 := NewScheduler(s, scopedCtx(testWorkspace), Config{
+		LockPath: lock, Now: func() time.Time { return now },
+		OnTick: func(ts time.Time) { ticks1 = append(ticks1, ts) },
+	})
+	sc2 := NewScheduler(s, scopedCtx(testWorkspace), Config{
+		LockPath: lock, Now: func() time.Time { return now },
+		OnTick: func(ts time.Time) { ticks2 = append(ticks2, ts) },
+	})
+	sc1.tryAcquire()
+	defer sc1.release()
+	sc2.tryAcquire()
+	if !sc1.owner || sc2.owner {
+		t.Fatal("only the first scheduler should own the lock")
+	}
+	sc1.tick(now)
+	sc2.tick(now)
+	if len(ticks1) != 1 || !ticks1[0].Equal(now) {
+		t.Fatalf("owner OnTick should run once with now, got %v", ticks1)
+	}
+	if len(ticks2) != 0 {
+		t.Fatalf("non-owner must not get OnTick, got %v", ticks2)
+	}
+}
+
+// Enqueue 把主动唤醒候选送进同一个 pending 队列：走 OnFire、Drain、Requeue。
+func TestSchedulerEnqueueWakeEvent(t *testing.T) {
+	s, _ := tempStore(t)
+	sc, _, fired := newSched(t, s, testWorkspace)
+	sc.Enqueue(Event{WakeID: "w1"})
+	if len(*fired) != 1 || (*fired)[0].WakeID != "w1" {
+		t.Fatalf("OnFire should see the wake event: %+v", *fired)
+	}
+	evs := sc.Drain()
+	if len(evs) != 1 || evs[0].WakeID != "w1" {
+		t.Fatalf("Drain = %+v", evs)
+	}
+	sc.Requeue(evs)
+	if again := sc.Drain(); len(again) != 1 || again[0].WakeID != "w1" {
+		t.Fatalf("Requeue lost the wake event: %+v", again)
+	}
+}
+
 // Requeue 把已 Drain 的事件按原序放回队首：交付失败不丢事件。
 func TestSchedulerRequeue(t *testing.T) {
 	s, _ := tempStore(t)
