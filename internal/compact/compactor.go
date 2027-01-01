@@ -29,21 +29,20 @@ const (
 	MinWindow = reserveSummary + reserveBuffer + reserveUser + reserveRemind + 8_000
 )
 
+// 压缩线取值（提案 v2 §2.5 / #17）：窗口的 20%，夹在 150–250K。
+// 1M 窗口 → 200,000；提醒线 = 压缩线 − reserveRemind = 180,000。
+const (
+	compactLinePct = 20
+	compactLineMin = 150_000
+	compactLineMax = 250_000
+)
+
 // Config 是压缩器的运行配置。
 type Config struct {
 	Window    int  // 模型上下文窗口（RUNE_CONTEXT_TOKENS）
 	MaxOutput int  // 端点单次输出上限（RUNE_MAX_OUTPUT_TOKENS），限定摘要调用的 max_tokens
 	Auto      bool // 强制压缩开关（RUNE_AUTOCOMPACT）；关闭时提醒、手动与模型入口仍生效
 	Overhead  int  // 不在 history 里、但每次请求都发送的 token（工具清单）
-	// CompactFrac >0 时压缩线收紧为 min(W−33K, ⌊W×CompactFrac⌋)：模型窗口不是
-	// 瓶颈、占用率才是——占用 <50% 时指令遵循可靠（bot 传 0.5，1M 窗口下落 500K）。
-	// 默认 0 关闭，行为与既有三条线一致。副作用：frac 生效时压缩线先于提醒线
-	// 触发，提醒不再出现，属预期。
-	CompactFrac float64
-	// CompactTokens >0 时压缩线再收紧为不超过该绝对值。大窗口（1M）下占比线
-	// 落在 500K，陪伴会话的 token 数永远到不了；绝对预算让历史按量压缩，
-	// 不依赖窗口大小。0 关闭。
-	CompactTokens int
 	// HeadMessages 是首部钉住的真实用户消息数；0=默认 3，负数=不钉。
 	// bot 会话的前 3 条消息可能是半年前的寒暄，钉住没有价值——记忆改由
 	// system 段常驻（runebot 路径），不再依赖首部。
@@ -55,26 +54,63 @@ type Config struct {
 	Subagent bool
 	// Reattach 返回摘要后重挂的附件文本（todo 列表当前状态）；可为 nil。
 	Reattach func() string
+	// ToolBudget 是每轮工具结果总预算（tokens）；0=默认 25K，夹在 20–30K。
+	ToolBudget int
+	// KeepTurns 是保留工具结果原文的最近用户轮数；0=默认 4，夹在 3–5。
+	KeepTurns int
+	// FlushMemory 在摘要把中间段折叠前调用（压缩前 flush 记忆）：events 是
+	// 即将被摘要的事件，实现方应把其中的持久事实写入记忆。flush 失败只告警，
+	// 不阻断压缩；nil 表示未装配记忆层。
+	FlushMemory func(ctx context.Context, events []agent.Message) error
+	// DroppedMemory 返回本轮 system 注入时因预算被丢弃的记忆名，写进每轮
+	// 总账的 dropped 字段；nil 时只记工具结果清除项。
+	DroppedMemory func(ctx context.Context) []string
 }
 
-// ReminderLine 是提醒线：W − 56K，提示模型择机压缩。
-func (c Config) ReminderLine() int {
-	return c.Window - reserveSummary - reserveBuffer - reserveUser - reserveRemind
-}
-
-// CompactLine 是强制压缩线：W − 33K，代码兜底压缩。
-// CompactFrac 生效时收紧到 ⌊W×frac⌋（取两者较小者，frac>≈0.97 时与旧线相同）。
+// CompactLine 是强制压缩线：窗口的 20%（夹在 150–250K，1M 窗口 = 200,000）。
+// 小窗口受四段预留 56K 封顶：compact ≤ W − (summary 20K + buffer 13K + user 3K)
+// = W − 36K，于是 ReminderLine = compact − 20K ≤ W − 56K，四段预留完整保留；
+// 大窗口（1M 等）20% 线远低于上限，按 20% 走。
 func (c Config) CompactLine() int {
-	line := c.Window - reserveSummary - reserveBuffer
-	if c.CompactFrac > 0 {
-		if f := int(float64(c.Window) * c.CompactFrac); f < line {
-			line = f
-		}
-	}
-	if c.CompactTokens > 0 && c.CompactTokens < line {
-		line = c.CompactTokens
+	line := c.Window * compactLinePct / 100
+	line = min(max(line, compactLineMin), compactLineMax)
+	if capLine := c.Window - reserveSummary - reserveBuffer - reserveUser; line > capLine {
+		line = capLine
 	}
 	return line
+}
+
+// ReminderLine 是提醒线：压缩线 − 20K（1M 窗口 = 180,000），提示模型择机压缩。
+// 提醒层从压缩线里扣出；小窗口下上限即 W − 56K（四段预留合计）。
+func (c Config) ReminderLine() int {
+	return c.CompactLine() - reserveRemind
+}
+
+// 每轮工具结果治理（提案 v2 §2.4 第 1 档 / #17）：总预算 20–30K tokens，
+// 最近 3–5 个用户轮保留原文；超预算的旧结果落 blob + 索引。
+const (
+	defaultToolBudget = 25_000
+	minToolBudget     = 20_000
+	maxToolBudget     = 30_000
+	defaultKeepTurns  = 4
+	minKeepTurns      = 3
+	maxKeepTurns      = 5
+)
+
+// toolBudget 返回每轮工具结果总预算：0 用默认 25K，夹在 20–30K。
+func (c Config) toolBudget() int {
+	if c.ToolBudget <= 0 {
+		return defaultToolBudget
+	}
+	return min(max(c.ToolBudget, minToolBudget), maxToolBudget)
+}
+
+// keepTurns 返回保留原文的最近用户轮数：0 用默认 4，夹在 3–5。
+func (c Config) keepTurns() int {
+	if c.KeepTurns <= 0 {
+		return defaultKeepTurns
+	}
+	return min(max(c.KeepTurns, minKeepTurns), maxKeepTurns)
 }
 
 // WorstPostTokens 估算压缩后视图的最坏体积：system + 摘要上限 + 尾部预算上限

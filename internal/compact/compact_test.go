@@ -11,13 +11,14 @@ import (
 	"runeharness/internal/scope"
 )
 
-// 卸载中段：大结果换索引且 blob 可读；<1K 的保留；过期的小结果也卸载并带
-// superseded 标记；>2K 的参数字段换索引且仍是合法 JSON；首尾不动；
-// 落库后 LoadHistory 与内存视图一致。
-func TestOffloadMiddle(t *testing.T) {
+// 每轮工具结果治理覆盖整个视图（含 tail）：超预算的旧结果落 blob + 索引；
+// 过期的小结果也卸载并带 superseded 标记；>2K 的旧参数字段换索引且仍是
+// 合法 JSON；最近轮原文不动；落库后 LoadHistory 与内存视图一致。
+func TestOffloadWholeViewAndTail(t *testing.T) {
 	c, st, ctx := newTestCompactor(t, nil)
 	heredoc, _ := json.Marshal(map[string]string{"command": "cat > f.go <<EOF\n" + big(5_000) + "\nEOF"})
-	msgs := chatOf(3, "ok", "done") // 首部 3 轮
+	msgs := chatOf(3, "ok", "done") // 首部 3 轮（结果很小）
+	// 第 4 轮：一条大结果（~30K token > 25K 预算）+ 一条被后读取代的小读 + 大参数
 	msgs = append(msgs,
 		agent.Message{Role: agent.RoleUser, Content: "question 4"},
 		agent.Message{Role: agent.RoleAssistant, ToolCalls: []agent.ToolCall{
@@ -25,33 +26,22 @@ func TestOffloadMiddle(t *testing.T) {
 			{ID: "w1", Name: "run_command", Arguments: heredoc},
 		}},
 		agent.Message{Role: agent.RoleTool, ToolCallID: "r1", Content: "old a.go"}, // 小，但被后面的重读取代
-		agent.Message{Role: agent.RoleTool, ToolCallID: "w1", Content: big(3_000)},
-		agent.Message{Role: agent.RoleAssistant, ToolCalls: []agent.ToolCall{{ID: "s1", Name: "run_command", Arguments: json.RawMessage(`{"command":"ls"}`)}}},
-		agent.Message{Role: agent.RoleTool, ToolCallID: "s1", Content: "tiny"},
+		agent.Message{Role: agent.RoleTool, ToolCallID: "w1", Content: big(120_000)},
 	)
-	msgs = append(msgs, chatOf(1, "ok", "done")[1:]...)
+	for n := 5; n <= 8; n++ { // 最近 4 轮（受保护）
+		msgs = append(msgs, turn(n, "ok", "done")...)
+	}
 	msgs = append(msgs,
 		agent.Message{Role: agent.RoleAssistant, ToolCalls: []agent.ToolCall{{ID: "r2", Name: "read_file", Arguments: json.RawMessage(`{"path": "a.go"}`)}}},
 		agent.Message{Role: agent.RoleTool, ToolCallID: "r2", Content: "new a.go"},
 	)
 	view := recordAll(t, st, ctx, msgs...)
-	seg := segments{}
-	for j := range view { // 手工切分：下标 19（第 2 次 question 1）起为尾部
-		switch {
-		case j == 0:
-			seg.system = append(seg.system, j)
-		case j < 19:
-			seg.middle = append(seg.middle, j)
-		default:
-			seg.tail = append(seg.tail, j)
-		}
-	}
-	out, saved, err := c.offload(ctx, view, seg)
+	out, stats, err := c.offload(ctx, view)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved <= 0 {
-		t.Fatalf("saved = %d", saved)
+	if stats.Saved <= 0 || len(stats.Offloaded) != 2 {
+		t.Fatalf("stats = %+v, want 2 offloaded results saving tokens", stats)
 	}
 	byCall := map[string]string{}
 	for _, m := range out {
@@ -60,10 +50,7 @@ func TestOffloadMiddle(t *testing.T) {
 		}
 	}
 	if !strings.HasPrefix(byCall["w1"], offloadedPrefix) {
-		t.Fatalf("3K result should be offloaded: %q", byCall["w1"])
-	}
-	if byCall["s1"] != "tiny" {
-		t.Fatal("<1K result that is not stale must stay")
+		t.Fatalf("over-budget old result should be offloaded: %q", byCall["w1"])
 	}
 	if !strings.Contains(byCall["r1"], "superseded by later call r2") {
 		t.Fatalf("stale read should be offloaded with marker: %q", byCall["r1"])
@@ -72,18 +59,27 @@ func TestOffloadMiddle(t *testing.T) {
 		t.Fatal("tail must not change")
 	}
 	ref := strings.TrimSuffix(strings.Split(byCall["w1"], "blob://")[1], "]")
-	if full, err := st.LoadBlob(ctx, ref); err != nil || full != big(3_000) {
+	if full, err := st.LoadBlob(ctx, ref); err != nil || full != big(120_000) {
 		t.Fatalf("offloaded blob unreadable: %v", err)
 	}
 	var args map[string]string
-	w1 := out[14].ToolCalls // 第 4 轮的 assistant
-	if err := json.Unmarshal(w1[1].Arguments, &args); err != nil {
+	var w1 *agent.Message
+	for i := range out {
+		for _, tc := range out[i].ToolCalls {
+			if tc.ID == "w1" {
+				w1 = &out[i]
+			}
+		}
+	}
+	if w1 == nil {
+		t.Fatal("assistant with w1 not found")
+	}
+	if err := json.Unmarshal(w1.ToolCalls[1].Arguments, &args); err != nil {
 		t.Fatalf("offloaded arguments must stay valid JSON: %v", err)
 	}
-	if !strings.HasPrefix(args["command"], argsPrefix) || w1[1].ID != "w1" {
+	if !strings.HasPrefix(args["command"], argsPrefix) || w1.ToolCalls[1].ID != "w1" {
 		t.Fatalf("large argument not offloaded: %q", args["command"])
 	}
-
 	sc, _ := scope.FromContext(ctx)
 	loaded, err := st.LoadHistory(ctx, sc.SessionID)
 	if err != nil {
@@ -101,7 +97,7 @@ func TestMaintainSummarizesAndRolls(t *testing.T) {
 	c, st, ctx := newTestCompactor(t, llm)
 	sc, _ := scope.FromContext(ctx)
 	// 30 轮、每轮 assistant 正文 ~4K token：总量 ~120K，正文不可卸载
-	view := recordAll(t, st, ctx, chatOf(30, "ok", big(16_000))...)
+	view := recordAll(t, st, ctx, heavyChat(30, 16_000)...)
 	next, err := c.Maintain(ctx, view)
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +121,7 @@ func TestMaintainSummarizesAndRolls(t *testing.T) {
 	}
 
 	// 继续工作再次过线：摘要输入含旧摘要，首部不变
-	more := recordAll(t, st, ctx, chatOf(25, "ok", big(16_000))[1:]...)
+	more := recordAll(t, st, ctx, heavyChat(25, 16_000)[1:]...)
 	next2, err := c.Maintain(ctx, append(next, more...))
 	if err != nil {
 		t.Fatal(err)
@@ -146,20 +142,21 @@ func TestMaintainSummarizesAndRolls(t *testing.T) {
 	}
 }
 
-// 熔断：调用报错 / 缺 SUMMARY / 压缩无效各计一次；第 3 次后自动通道不再调 API，
-// 模型入口返回 ErrCircuitOpen；/compact 照常执行，成功后清零。
+// 熔断：调用报错 / 缺 SUMMARY / 防编造校验失败各计一次；第 3 次后自动通道不再
+// 调 API，模型入口返回 ErrCircuitOpen；/compact 照常执行，成功后清零。
 func TestBreaker(t *testing.T) {
+	fabricated := "SUMMARY:\n见 blob://res-deadbeef"
 	llm := &fakeLLM{
 		errs: []error{errBoom},
 		replies: []string{
 			"",                                                    // call 0: errBoom
-			"no summary section here", "still no summary section", // call 1 + retry
-			"SUMMARY:\n" + big(500_000), // call 3: ineffective summary
+			"no summary section here", "still no summary section", // call 1 + retry: unparsable
+			fabricated, fabricated, // call 3 + retry: summary_fabricated
 		},
 	}
 	c, st, ctx := newTestCompactor(t, llm)
 	// 22 轮：粗估 ~98K，介于强制压缩线 95K 与阻断线 108K 之间
-	view := recordAll(t, st, ctx, chatOf(22, "ok", big(16_000))...)
+	view := recordAll(t, st, ctx, heavyChat(22, 16_000)...)
 	if est := Estimate(view, 0); est < c.cfg.CompactLine() || est >= c.cfg.BlockLine() {
 		t.Fatalf("fixture estimate %d out of range", est)
 	}
@@ -175,7 +172,7 @@ func TestBreaker(t *testing.T) {
 	if st, _ := c.loadState(ctx); st.Failures != 3 {
 		t.Fatalf("failures = %d, want 3", st.Failures)
 	}
-	if _, err := c.Maintain(ctx, view); err != nil || llm.calls() != 4 {
+	if _, err := c.Maintain(ctx, view); err != nil || llm.calls() != 5 {
 		t.Fatalf("open circuit: Maintain err=%v, calls=%d (want no new call)", err, llm.calls())
 	}
 	if _, err := c.Compact(ctx, view, "model"); !errors.Is(err, ErrCircuitOpen) {
@@ -189,6 +186,24 @@ func TestBreaker(t *testing.T) {
 	}
 }
 
+// 压缩无效：摘要产物已压到 8K 上限，但压缩后的视图本身仍 ≥ 压缩线（system 与
+// 尾部就撑满），判 errIneffective，计入熔断。
+func TestIneffectiveCompaction(t *testing.T) {
+	c, st, ctx := newTestCompactor(t, &fakeLLM{})
+	msgs := []agent.Message{
+		{Role: agent.RoleSystem, Content: big(400_000)},
+		{Role: agent.RoleUser, Content: "q1"},
+		{Role: agent.RoleUser, Content: "q2"},
+		{Role: agent.RoleUser, Content: "q3"},
+		{Role: agent.RoleUser, Content: "q4"},
+		{Role: agent.RoleAssistant, Content: big(400_000)},
+	}
+	view := recordAll(t, st, ctx, msgs...)
+	if _, err := c.Compact(ctx, view, "model"); !errors.Is(err, errIneffective) {
+		t.Fatalf("err = %v, want errIneffective", err)
+	}
+}
+
 // 被动自愈：端点报出的窗口钳小有效配置并持久化；只往下钳。
 func TestNoteLimitClampsAndPersists(t *testing.T) {
 	c, _, ctx := newTestCompactor(t, nil)
@@ -196,8 +211,8 @@ func TestNoteLimitClampsAndPersists(t *testing.T) {
 	if c.cfg.Window != 90_000 {
 		t.Fatalf("window = %d, want clamped to 90000", c.cfg.Window)
 	}
-	if c.cfg.CompactLine() != 90_000-33_000 {
-		t.Fatalf("compact line = %d", c.cfg.CompactLine())
+	if want := 90_000 - (reserveSummary + reserveBuffer + reserveUser); c.cfg.CompactLine() != want {
+		t.Fatalf("compact line = %d, want %d (W−36K four-part reserve)", c.cfg.CompactLine(), want)
 	}
 	st, _ := c.loadState(ctx)
 	if st.WindowLimit != 90_000 {
@@ -226,7 +241,7 @@ func TestBlockLineWhenCircuitOpen(t *testing.T) {
 	if err := c.saveState(ctx, state{Failures: maxFailures}); err != nil {
 		t.Fatal(err)
 	}
-	view := recordAll(t, st, ctx, chatOf(30, "ok", big(20_000))...) // ~150K > 108K
+	view := recordAll(t, st, ctx, heavyChat(30, 20_000)...) // ~150K > 108K
 	if _, err := c.Maintain(ctx, view); !errors.Is(err, agent.ErrContextFull) {
 		t.Fatalf("err = %v, want ErrContextFull", err)
 	}

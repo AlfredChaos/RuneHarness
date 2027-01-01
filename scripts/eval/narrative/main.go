@@ -9,9 +9,13 @@
 //	reconstruct  print the rebuilt system prompt size, the view size and the
 //	             token estimate. Use it to validate the rebuild against the
 //	             production turn_end rows (system_bytes, prompt_tokens).
-//	behave       one chat call WITH the production tool list. It records
-//	             whether the model tells the story or detours into tool calls.
-//	quality      one chat call WITHOUT tools per (arm × run); story text only.
+//	behave       one production read-only turn WITH the bot tool face
+//	             (get_current_time + memory ReadTool: read/list/about/history,
+//	             executed against the rebuilt snapshot with a real scope).
+//	             Records detour calls in tool_calls (any non-read-only/unknown
+//	             call, or ending on tools) and executed reads in tool_log/reads.
+//	quality      same read-only tool turn per (arm × run); judge scores the
+//	             final story text only.
 //	             Arms: A full view, B production-compacted view, C3/C7 last N
 //	             user turns, G full view without tool traffic, D system only,
 //	             E system only + dropped rule bodies restored, F arm D on a
@@ -48,16 +52,13 @@ import (
 	"github.com/joho/godotenv"
 
 	"runeharness/internal/agent"
-	"runeharness/internal/bgtask"
 	"runeharness/internal/compact"
 	timecfg "runeharness/internal/config"
-	"runeharness/internal/cron"
 	"runeharness/internal/llm"
 	"runeharness/internal/memory"
 	"runeharness/internal/prompt"
 	"runeharness/internal/scope"
 	"runeharness/internal/session/sqlite"
-	"runeharness/internal/todo"
 	"runeharness/internal/tools"
 )
 
@@ -68,7 +69,6 @@ const (
 	// Production bot settings (runebot.env + cmd/runebot/main.go, read 2026-12-30).
 	prodWindow        = 1_000_000
 	prodMaxOutput     = 8192
-	prodCompactTokens = 80_000
 	prodEffort        = "high"
 	prodMaxCompletion = 131072
 	// ruleBodies are the memory entries the SOUL delegates story telling to.
@@ -91,6 +91,7 @@ type config struct {
 	arms     string
 	runs     int
 	out      string
+	force    bool
 	ref      string
 	seed     uint64
 	conc     int
@@ -115,6 +116,7 @@ func main() {
 	flag.StringVar(&c.arms, "arms", "", "comma-separated arms")
 	flag.IntVar(&c.runs, "runs", 3, "runs per arm")
 	flag.StringVar(&c.out, "out", "", "output directory")
+	flag.BoolVar(&c.force, "force", false, "compact mode: call Compact even below the compaction line (summary parser/fidelity gate)")
 	flag.StringVar(&c.ref, "ref", "", "reference story file (judge mode)")
 	flag.Uint64Var(&c.seed, "seed", 20261230, "random seed")
 	flag.IntVar(&c.conc, "conc", 3, "max concurrent requests")
@@ -142,17 +144,27 @@ func run(c *config) error {
 
 // ---- production rebuild -----------------------------------------------------
 
-// prodTools mirrors the tool registry of cmd/runebot with the companion
-// profile and RUNE_SUBAGENT unset: 11 tools, same order as the config log.
-func prodTools() *tools.Registry {
-	return tools.NewRegistry(
-		tools.CurrentTime{}, tools.ListDir{}, tools.ReadFile{}, tools.RunCommand{}, todo.NewManager(),
-		bgtask.ListTool{}, bgtask.KillTool{}, compact.Tool{},
-		cron.CreateTool{}, cron.ListTool{}, cron.DeleteTool{},
-	)
+// prodTools mirrors the bot tool face of cmd/runebot when no cron store is
+// configured (botTools(mem, nil)): get_current_time + the read-only memory
+// tool (ReadTool: read/list/about/history). ChatTool (propose/forget), zero
+// value cron tools and write tools are deliberately NOT registered here, so
+// behave/quality can never mutate the rebuilt snapshot or panic on a nil store.
+func prodTools(mem *memory.Memory) *tools.Registry {
+	if mem == nil {
+		var err error
+		if mem, err = memory.New(nil, nil, memory.Config{DBPath: ":memory:", Profile: memory.Lookup("companion")}); err != nil {
+			panic(err)
+		}
+		defer mem.Close()
+	}
+	return tools.NewRegistry(tools.CurrentTime{}, mem.ReadTool())
 }
 
-func prodOverhead() int { return compact.TextTokens(string(mustJSON(prodTools().Specs()))) }
+// memScopeCtx 是读取/渲染快照记忆与执行只读 memory 工具共用的 scope：
+// TenantID/SubjectID 与 rebuildMemory 的注入一致（space = subject/<subject>）。
+func memScopeCtx() context.Context {
+	return scope.WithScope(context.Background(), scope.Scope{TenantID: tenantID, SubjectID: subject, SessionID: "eval"})
+}
 
 type memRow struct {
 	name, typ, descr, body, source string
@@ -166,6 +178,22 @@ type memoryView struct {
 	rows                    map[string]memRow // replayed state at the version
 	injected, droppedBodies []string          // bodies inside / outside the budget
 	walk                    []walkRow         // budget walk in BodiesOf order
+	live                    *memory.Memory    // 临时库句柄：behave 模式执行 memory read 用
+	tmpDB                   string
+}
+
+// closeLive 关闭重建用的临时记忆库并删除临时文件。
+func (mv *memoryView) closeLive() {
+	if mv.live != nil {
+		mv.live.Close()
+		mv.live = nil
+	}
+	if mv.tmpDB != "" {
+		os.Remove(mv.tmpDB)
+		os.Remove(mv.tmpDB + "-wal")
+		os.Remove(mv.tmpDB + "-shm")
+		mv.tmpDB = ""
+	}
 }
 
 // walkRow is one step of the legacy body-budget walk (MaxBodyBytes = 16384,
@@ -275,7 +303,13 @@ func rebuildMemory(memDB string, version int64) (memoryView, error) {
 	}
 
 	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("narrative-mem-%d.db", time.Now().UnixNano()))
-	defer os.Remove(tmp)
+	defer func() {
+		if mv.live == nil { // 失败早退路径：清理临时库；成功时由 closeLive 负责
+			os.Remove(tmp)
+			os.Remove(tmp + "-wal")
+			os.Remove(tmp + "-shm")
+		}
+	}()
 	prof := memory.Lookup("companion")
 	st, err := memory.Open(tmp, prof) // creates the schema
 	if err != nil {
@@ -326,10 +360,10 @@ func rebuildMemory(memDB string, version int64) (memoryView, error) {
 	if err != nil {
 		return mv, err
 	}
-	defer mem.Close()
-	ctx := scope.WithScope(context.Background(), scope.Scope{TenantID: tenantID, SubjectID: subject, SessionID: "eval"})
-	r, err := mem.Render(ctx)
+	mv.live, mv.tmpDB = mem, tmp
+	r, err := mem.Render(memScopeCtx())
 	if err != nil {
+		mv.closeLive()
 		return mv, err
 	}
 	mv.text, mv.indexBytes, mv.bodyBytes = r.Text, r.IndexBytes, r.BodyBytes
@@ -374,8 +408,8 @@ func rebuildMemory(memDB string, version int64) (memoryView, error) {
 }
 
 // buildSystem is the production system prompt: SOUL, tools, memory guide, memory block.
-func buildSystem(soul, memoryBody string) string {
-	return prompt.BuildBot(prompt.Env{Soul: soul, Tools: prodTools().Specs(),
+func buildSystem(soul, memoryBody string, reg *tools.Registry) string {
+	return prompt.BuildBot(prompt.Env{Soul: soul, Tools: reg.Specs(),
 		MemoryGuide: systemGuide(), MemoryBody: memoryBody})
 }
 
@@ -385,7 +419,7 @@ func systemGuide() string {
 		panic(err)
 	}
 	defer mem.Close()
-	return mem.SystemGuide()
+	return mem.ReadOnlyGuide()
 }
 
 // withRules appends dropped rule bodies in the same block shape as renderInject.
@@ -585,23 +619,31 @@ func (r *recLLM) Chat(ctx context.Context, h []agent.Message, specs []tools.Spec
 }
 
 type result struct {
-	Mode        string           `json:"mode"`
-	Arm         string           `json:"arm"`
-	Run         int              `json:"run"`
-	Model       string           `json:"model"`
-	Prompt      string           `json:"prompt"`
-	Msgs        int              `json:"msgs"`
-	EstTokens   int              `json:"est_tokens"`
-	PromptTok   int              `json:"prompt_tokens"`
-	CompleteTok int              `json:"completion_tokens"`
-	Cached      int              `json:"cached"`
-	DurMs       int64            `json:"duration_ms"`
-	Finish      string           `json:"finish"`
-	ToolCalls   []map[string]any `json:"tool_calls,omitempty"`
-	Content     string           `json:"content"`
-	Thinking    string           `json:"thinking,omitempty"`
-	Retries     int              `json:"retries"`
-	Error       string           `json:"error,omitempty"`
+	Mode        string `json:"mode"`
+	Arm         string `json:"arm"`
+	Run         int    `json:"run"`
+	Model       string `json:"model"`
+	Prompt      string `json:"prompt"`
+	Msgs        int    `json:"msgs"`
+	EstTokens   int    `json:"est_tokens"`
+	PromptTok   int    `json:"prompt_tokens"`
+	CompleteTok int    `json:"completion_tokens"`
+	Cached      int    `json:"cached"`
+	DurMs       int64  `json:"duration_ms"`
+	Finish      string `json:"finish"`
+	// ToolCalls 是绕路调用：非白名单/只读外的调用，或耗尽步数仍停在工具
+	// 调用上；behave/quality 以 len(ToolCalls)==0 && content!="" 判"讲故事"。
+	ToolCalls []map[string]any `json:"tool_calls,omitempty"`
+	// ToolLog 是已执行的只读工具调用（name/args/ok/chars，失败带 err），
+	// 证明 memory read 真的读到了快照内容而不是 scope 报错。
+	ToolLog []map[string]any `json:"tool_log,omitempty"`
+	// Reads 是成功执行的 memory read 名字，供 gate 断言真实读取链路。
+	Reads    []string `json:"reads,omitempty"`
+	Steps    int      `json:"steps,omitempty"` // 模型调用步数（behave/quality）
+	Content  string   `json:"content"`
+	Thinking string   `json:"thinking,omitempty"`
+	Retries  int      `json:"retries"`
+	Error    string   `json:"error,omitempty"`
 }
 
 func toolCallMaps(tcs []agent.ToolCall) []map[string]any {
@@ -628,6 +670,7 @@ func call(c channel, msgs []agent.Message, specs []tools.Spec) result {
 		resp, err = one()
 	}
 	res.Model, res.Msgs, res.DurMs = c.model, len(msgs), time.Since(started).Milliseconds()
+	res.Steps = 1
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -636,6 +679,119 @@ func call(c channel, msgs []agent.Message, specs []tools.Spec) result {
 	res.ToolCalls, res.Finish = toolCallMaps(resp.Message.ToolCalls), string(resp.FinishReason)
 	if resp.Message.Usage != nil {
 		res.PromptTok, res.CompleteTok, res.Cached = resp.Message.Usage.Prompt, resp.Message.Usage.Completion, resp.Message.Usage.Cached
+	}
+	return res
+}
+
+// runReadOnlyTool 只执行评测白名单里的调用：get_current_time，或 memory 工具
+// 的只读 op（read/list/about/history）。其它调用（propose/forget 等非只读
+// op、未知工具、cron）在分发前硬拒，既不碰快照也不会在 nil store 上 panic。
+func runReadOnlyTool(ctx context.Context, reg *tools.Registry, tc agent.ToolCall) (out tools.Result, allowed bool, readName string) {
+	refuse := func(msg string) (tools.Result, bool, string) {
+		return tools.Result{Output: msg, IsError: true}, false, ""
+	}
+	if tc.Name == memory.ToolName {
+		var fields map[string]any
+		if err := json.Unmarshal(tc.Arguments, &fields); err != nil {
+			return refuse("refused: invalid memory arguments: " + err.Error())
+		}
+		op, _ := fields["op"].(string)
+		name, _ := fields["name"].(string)
+		args := tc.Arguments
+		// 模型有时只给 name 省略 op：按 read 归一后再走真实 ReadTool（否则
+		// 生产工具会报 unknown op）；其余非只读 op 仍然硬拒并记绕路。
+		if op == "" && name != "" {
+			fields["op"] = "read"
+			op = "read"
+			b, err := json.Marshal(fields)
+			if err != nil {
+				return refuse("refused: cannot normalize memory arguments: " + err.Error())
+			}
+			args = b
+		}
+		if !evalReadOnlyOps[op] {
+			return refuse(fmt.Sprintf("refused: op %q is not available on the read-only memory tool", op))
+		}
+		out = reg.Call(ctx, tc.Name, args)
+		a := struct {
+			Op   string `json:"op"`
+			Name string `json:"name"`
+		}{Op: op, Name: name}
+		if a.Op == "read" && a.Name != "" && !out.IsError {
+			readName = a.Name
+		}
+		return out, true, readName
+	}
+	if tc.Name == (tools.CurrentTime{}).Spec().Name {
+		return reg.Call(ctx, tc.Name, tc.Arguments), true, ""
+	}
+	return refuse(fmt.Sprintf("refused: tool %q is not available in the eval read-only tool face", tc.Name))
+}
+
+// behaveCall 驱动生产只读工具循环（behave/quality）：模型可调 get_current_time
+// 与 memory 只读 op（read/list/about/history），调用在带快照 scope 的 ctx 上
+// 真实执行（memory read 读的是 rebuild 出的临时库），结果回填后继续，直到
+// 输出正文或耗尽 maxSteps。非白名单调用被硬拒并记入 ToolCalls（绕路）；最终
+// 文本步之前的白名单调用不算绕路，但必须真的执行成功（ToolLog ok/chars）。
+func behaveCall(ctx context.Context, ch channel, msgs []agent.Message, reg *tools.Registry, maxSteps int) result {
+	started := time.Now()
+	cur := append([]agent.Message(nil), msgs...)
+	var res result
+	for step := range maxSteps {
+		cctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		resp, err := ch.client().Chat(cctx, cur, reg.Specs(), nil)
+		cancel()
+		res.Model, res.Msgs, res.DurMs, res.Steps = ch.model, len(cur), time.Since(started).Milliseconds(), step+1
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		if u := resp.Message.Usage; u != nil {
+			res.PromptTok, res.CompleteTok, res.Cached = u.Prompt, u.Completion, u.Cached
+		}
+		res.Content, res.Thinking, res.Finish = resp.Message.Content, resp.Message.Thinking, string(resp.FinishReason)
+		if len(resp.Message.ToolCalls) == 0 {
+			return res
+		}
+		cur = append(cur, resp.Message)
+		for _, tc := range resp.Message.ToolCalls {
+			out, allowed, readName := runReadOnlyTool(ctx, reg, tc)
+			if !allowed {
+				res.ToolCalls = append(res.ToolCalls, map[string]any{
+					"name": tc.Name, "args": string(tc.Arguments), "refused": true,
+				})
+			} else {
+				entry := map[string]any{"name": tc.Name, "args": string(tc.Arguments),
+					"ok": !out.IsError, "chars": len(out.Output)}
+				// （args 为模型原始参数；memory 缺 op 时已在 runReadOnlyTool 内归一为 read）
+				if out.IsError {
+					entry["err"] = firstLine(out.Output)
+				}
+				res.ToolLog = append(res.ToolLog, entry)
+				if readName != "" {
+					res.Reads = append(res.Reads, readName)
+				}
+				if out.IsError {
+					// 白名单调用执行失败（例如 memory read 缺 scope 报错）也记绕路：
+					// gate 必须证明工具真的读到了快照内容，不能静默放行。
+					res.ToolCalls = append(res.ToolCalls, map[string]any{
+						"name": tc.Name, "args": string(tc.Arguments), "error": firstLine(out.Output),
+					})
+				}
+			}
+			content := out.Output
+			if out.IsError && content == "" {
+				content = "error"
+			}
+			cur = append(cur, agent.Message{Role: agent.RoleTool, ToolCallID: tc.ID, Content: content})
+		}
+		if step == maxSteps-1 {
+			res.Finish = "max_steps"
+			// 步数耗尽仍停在工具调用上：这些调用同样算绕路。
+			res.ToolCalls = append(res.ToolCalls, toolCallMaps(resp.Message.ToolCalls)...)
+			res.Content = ""
+			return res
+		}
 	}
 	return res
 }
@@ -649,13 +805,14 @@ type rebuilt struct {
 	sysRules string // same, with the dropped rule bodies restored
 	view     []agent.Message
 	bView    []agent.Message // arm B: system + production-compacted view
+	reg      *tools.Registry
 	specs    []tools.Spec
 	overhead int
 }
 
 // prodOpts / prodCompactConfig are the production sampling and compactor
 // settings of cmd/runebot (RUNE_REASONING_EFFORT=high, RUNE_MAX_COMPLETION_TOKENS,
-// 1M window, CompactFrac 0.5, RUNE_COMPACT_TOKENS default 80K, companion prompt).
+// 1M window → default compaction line 200K / reminder 180K, companion prompt).
 func prodOpts() llm.Opts {
 	return llm.Opts{ReasoningEffort: prodEffort, MaxCompletionTokens: prodMaxCompletion}
 }
@@ -663,14 +820,12 @@ func prodOpts() llm.Opts {
 func prodCompactConfig(overhead int) compact.Config {
 	return compact.Config{
 		Window: prodWindow, MaxOutput: prodMaxOutput, Auto: true, Overhead: overhead,
-		CompactFrac: 0.5, CompactTokens: prodCompactTokens, HeadMessages: -1, Prompt: compact.CompanionPrompt,
+		HeadMessages: -1, Prompt: compact.CompanionPrompt,
 	}
 }
 
 func rebuild(c *config) (rebuilt, error) {
-	rb := rebuilt{specs: prodTools().Specs()}
-	overhead := prodOverhead()
-	rb.overhead = overhead
+	rb := rebuilt{}
 	soul, err := os.ReadFile(c.soul)
 	if err != nil {
 		return rb, err
@@ -679,8 +834,11 @@ func rebuild(c *config) (rebuilt, error) {
 	if rb.mem, err = rebuildMemory(c.memory, c.memver); err != nil {
 		return rb, err
 	}
-	rb.sys = buildSystem(rb.soul, rb.mem.text)
-	rb.sysRules = buildSystem(rb.soul, withRules(rb.mem, ruleBodyStory, ruleBodyBond))
+	rb.reg = prodTools(rb.mem.live)
+	rb.specs = rb.reg.Specs()
+	rb.overhead = compact.TextTokens(string(mustJSON(rb.specs)))
+	rb.sys = buildSystem(rb.soul, rb.mem.text, rb.reg)
+	rb.sysRules = buildSystem(rb.soul, withRules(rb.mem, ruleBodyStory, ruleBodyBond), rb.reg)
 	fmt.Printf("memory rebuild: memver=%d entries=%d index_bytes=%d body_bytes=%d injected=%d/%d\n",
 		c.memver, len(rb.mem.rows), rb.mem.indexBytes, rb.mem.bodyBytes, len(rb.mem.injected), len(rb.mem.rows))
 	fmt.Printf("  injected: %s\n", strings.Join(rb.mem.injected, ", "))
@@ -697,6 +855,7 @@ func rebuild(c *config) (rebuilt, error) {
 		fmt.Printf("  %s %-40s %6dB cum=%6d\n", state, w.name, w.bytes, w.cum)
 	}
 	if rb.view, err = loadView(c.sessions, c.session, c.upto); err != nil {
+		rb.mem.closeLive()
 		return rb, err
 	}
 	return rb, nil
@@ -707,7 +866,9 @@ func rebuild(c *config) (rebuilt, error) {
 // N user turns · G full view without tool traffic · D system only · E system only
 // with dropped rule bodies restored · F arm D on the second channel.
 // behave: base = production system + full view · rules = same with the dropped
-// rule bodies restored.
+// rule bodies restored. "The model calls a tool" is measured over the whole
+// turn: tools that run (read-only memory read etc.) are executed and the turn
+// continues; only ending on tool calls counts as a detour.
 func (rb *rebuilt) armMessages(arm string, prompt string, now time.Time) []agent.Message {
 	var h []agent.Message
 	sys := rb.sys
@@ -738,6 +899,7 @@ func experiment(c *config) error {
 	if err != nil {
 		return err
 	}
+	defer rb.mem.closeLive()
 	// The request time: 30s after the last row of the view (the gap text in
 	// <runtime-context> then reads like production).
 	now := time.UnixMilli(lastCreated(rb.view)).Add(30 * time.Second)
@@ -844,19 +1006,25 @@ func experiment(c *config) error {
 			} else {
 				msgs = rb.armMessages(j.arm, c.prompt, now)
 			}
-			specs := rb.specs
-			if c.mode == "quality" {
-				specs = nil
+			var res result
+			if c.mode == "behave" || c.mode == "quality" {
+				// 合并 #12/#14 后生产 bot 带只读 memory 工具：behave/quality 都跑
+				// 真实只读工具循环（带快照 scope 执行白名单调用并续跑），避免把
+				// 合法的 memory read 当成绕路，或无工具时模型把工具调用写成 DSML 正文。
+				// 步数上限与生产 bot 的 maxToolSteps=8 对齐。
+				res = behaveCall(memScopeCtx(), ch, msgs, rb.reg, 8)
+			} else {
+				res = call(ch, msgs, rb.specs)
 			}
-			res := call(ch, msgs, specs)
 			res.Mode, res.Arm, res.Run, res.Prompt = c.mode, j.arm, j.run, c.prompt
 			res.EstTokens = compact.Estimate(msgs, rb.overhead)
 			b, _ := json.Marshal(res)
 			mu.Lock()
 			jl.Write(append(b, '\n'))
 			mu.Unlock()
-			fmt.Printf("%-3s run%d %-16s est=%-6d prompt=%-6d completion=%-5d tools=%d finish=%s retries=%d dur=%dms %s\n",
-				j.arm, j.run, res.Model, res.EstTokens, res.PromptTok, res.CompleteTok, len(res.ToolCalls), res.Finish, res.Retries, res.DurMs, firstLine(res.Error))
+			fmt.Printf("%-3s run%d %-16s est=%-6d prompt=%-6d completion=%-5d detour=%d reads=%d steps=%d finish=%s retries=%d dur=%dms %s\n",
+				j.arm, j.run, res.Model, res.EstTokens, res.PromptTok, res.CompleteTok,
+				len(res.ToolCalls), len(res.Reads), res.Steps, res.Finish, res.Retries, res.DurMs, firstLine(res.Error))
 		}(j, i)
 	}
 	wg.Wait()
@@ -1202,13 +1370,20 @@ func compactRepro(c *config, rb *rebuilt) error {
 	}
 	before := compact.Estimate(msgs, rb.overhead)
 	started := time.Now()
-	next, err := comp.Maintain(evalCtx(c), msgs)
+	var next []agent.Message
+	if c.force {
+		next, err = comp.Compact(evalCtx(c), msgs, "manual")
+	} else {
+		next, err = comp.Maintain(evalCtx(c), msgs)
+	}
 	after := compact.Estimate(next, rb.overhead)
 	rec.mu.Lock()
 	calls := append([]recCall(nil), rec.calls...)
 	rec.mu.Unlock()
 	fmt.Printf("compact repro: upto=%d est_before=%d est_after=%d calls=%d err=%v dur=%s\n",
 		c.upto, before, after, len(calls), err, time.Since(started).Round(time.Millisecond))
+	fmt.Printf("compact line: reminder=%d compact=%d block=%d\n",
+		comp.Config().ReminderLine(), comp.Config().CompactLine(), comp.Config().BlockLine())
 	for i, rc := range calls {
 		fmt.Printf("  call %d: messages=%d input_chars=%d content_chars=%d thinking_chars=%d err=%s\n",
 			i+1, rc.Messages, rc.InputLen, len(rc.Content), len(rc.Thinking), firstLine(rc.Err))
@@ -1432,7 +1607,8 @@ func printScores(scores []score) {
 	for _, s := range scores {
 		a, ok := byArm[s.Arm]
 		if !ok {
-			a, byArm[s.Arm] = &agg{}, &agg{}
+			a = &agg{}
+			byArm[s.Arm] = a
 			order = append(order, s.Arm)
 		}
 		if s.Error != "" {

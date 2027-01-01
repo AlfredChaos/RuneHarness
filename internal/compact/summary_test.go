@@ -41,7 +41,7 @@ func TestParseSummaryVariants(t *testing.T) {
 func TestSummaryAcceptsHashHeading(t *testing.T) {
 	llm := &fakeLLM{replies: []string{"ANALYSIS:\nstuff happened\n\n# SUMMARY\nhash heading body"}}
 	c, st, ctx := newTestCompactor(t, llm)
-	view := recordAll(t, st, ctx, chatOf(22, "ok", big(16_000))...)
+	view := recordAll(t, st, ctx, heavyChat(22, 16_000)...)
 	next, err := c.Maintain(ctx, view)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestSummaryRetriesUnparsableOnce(t *testing.T) {
 		"SUMMARY:\nretried summary",
 	}}
 	c, st, ctx := newTestCompactor(t, llm)
-	view := recordAll(t, st, ctx, chatOf(22, "ok", big(16_000))...)
+	view := recordAll(t, st, ctx, heavyChat(22, 16_000)...)
 	next, err := c.Maintain(ctx, view)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestCompactionFailureTrace(t *testing.T) {
 	}
 	c, st, ctx := newTestCompactor(t, llm)
 	sc, _ := scope.FromContext(ctx)
-	view := recordAll(t, st, ctx, chatOf(22, "ok", big(16_000))...)
+	view := recordAll(t, st, ctx, heavyChat(22, 16_000)...)
 
 	if _, err := c.Maintain(ctx, view); err != nil {
 		t.Fatalf("summary call failure must not fail the turn: %v", err)

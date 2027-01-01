@@ -10,9 +10,16 @@ import (
 	"testing"
 
 	"runeharness/internal/agent"
+	"runeharness/internal/scope"
 	"runeharness/internal/session/sqlite"
 	"runeharness/internal/tools"
 )
+
+// sessionID 取 ctx 绑定的会话 id（断言折叠视图用）。
+func sessionID(ctx context.Context) string {
+	sc, _ := scope.FromContext(ctx)
+	return sc.SessionID
+}
 
 // recordAll 把消息逐条落库并写回行 id，模拟 loop 的 push。
 func recordAll(t *testing.T, st *sqlite.Store, ctx context.Context, msgs ...agent.Message) []agent.Message {
@@ -47,6 +54,12 @@ func chatOf(turns int, toolOut, final string) []agent.Message {
 		msgs = append(msgs, turn(n, toolOut, final)...)
 	}
 	return msgs
+}
+
+// heavyChat 造 n 轮大正文对话：体积放在 assistant 正文（不可卸载）里，
+// 用来把视图推到强制压缩线之上而不触发每轮工具结果预算卸载。
+func heavyChat(turns, finalBytes int) []agent.Message {
+	return chatOf(turns, "ok", big(finalBytes))
 }
 
 // fakeLLM 是脚本化的摘要模型：按顺序返回 replies，记录每次收到的输入。

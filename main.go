@@ -254,12 +254,20 @@ func main() {
 	// 压缩器：thresholds/卸载/摘要/熔断都在它身上；Overhead 是每次请求
 	// 随消息一起发送的工具清单，估算时要计入。
 	specsJSON, _ := json.Marshal(registry.Specs())
-	comp, err := compact.New(model, store, compact.Config{
+	compCfg := compact.Config{
 		Window: cfg.ContextTokens, MaxOutput: cfg.MaxOutputTokens,
 		Auto:     cfg.AutoCompact,
 		Overhead: compact.TextTokens(string(specsJSON)),
 		Reattach: todos.Snapshot,
-	})
+	}
+	if mem != nil {
+		// 压缩前 flush 记忆（≤8,000 字）：摘要把中间段折叠前先沉淀持久事实。
+		compCfg.FlushMemory = func(ctx context.Context, events []agent.Message) error {
+			_, err := mem.Flush(ctx, events)
+			return err
+		}
+	}
+	comp, err := compact.New(model, store, compCfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)

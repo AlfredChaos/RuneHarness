@@ -25,8 +25,10 @@ SUMMARY: an updated summary that replaces EXISTING SUMMARY.
   8. Next step
 
 Rules:
-- Copy paths, identifiers, commands and error strings exactly.
+- Copy paths, identifiers, commands, error strings and quoted user text exactly.
 - Do not invent facts. Mark anything uncertain as "uncertain".
+- Only facts stated in EXISTING SUMMARY or NEW EVENTS may appear. A rule may be written only when the user stated it or explicitly corrected it; never turn assistant behaviour, guesses or environment/tool noise into a rule.
+- Every quoted string, path and blob:// reference must be copied from the input.
 - A result marked "superseded by" is outdated; do not report its content as current.
 - Write in the language of the conversation.
 - Keep SUMMARY under %d tokens.`
@@ -59,6 +61,14 @@ Rules:
   made in this session verbatim, with its absolute date. When corrections on the
   same topic conflict, the newest one is the current version — rewrite that line,
   do not append a contradicting one.
+- A [correction] or [permanent] line must come from something the user actually
+  said (quote or close paraphrase) in EXISTING SUMMARY or NEW EVENTS. Never write
+  an assistant behaviour, a guess, or tool/environment noise as a rule: if the
+  assistant asked a clarifying question and the user complained it was slow, do
+  not write "ask first" as a rule.
+- Preserve concrete style requirements the user gave (for example rhythm, line
+  breaks, specific characters) instead of generic principles.
+- Copy every quoted string, path and blob:// reference from the input exactly.
 - When space is short, drop [ephemeral] and stale [durable] lines before any
   [correction] or [permanent] line.
 - Do not invent facts. Do not restate the verbatim recent turns.

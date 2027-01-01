@@ -26,57 +26,62 @@ type state struct {
 	WindowLimit int `json:"window_limit,omitempty"` // 端点报出的真实窗口（被动自愈钳制）
 }
 
-// Maintain 在每次 Chat 前调用（plan §4.4）：用量 ≥ 强制压缩线时先卸载中段，
-// 卸载后仍过线再做摘要。摘要失败不中止本轮，history 原样继续、计入熔断；
-// 只有用量已过阻断线且压不下来时返回 agent.ErrContextFull 拒发。
+// Maintain 在每次 Chat 前调用（plan §4.4 + #17）：先做每轮工具结果预算治理
+// （覆盖 tail、不等压缩线、记每轮总账），用量 ≥ 强制压缩线时再做摘要。
+// 摘要失败不中止本轮，history 原样继续、计入熔断；只有用量已过阻断线且
+// 压不下来时返回 agent.ErrContextFull 拒发。
 func (c *Compactor) Maintain(ctx context.Context, view []agent.Message) ([]agent.Message, error) {
-	est := Estimate(view, c.cfg.Overhead)
-	if est < c.cfg.CompactLine() {
-		return view, nil
-	}
-	if !c.cfg.Auto {
-		return view, c.blockIfFull(est)
-	}
-	next, saved, err := c.offload(ctx, view, c.segment(view, false))
+	next, stats, err := c.offload(ctx, view)
 	if err != nil {
 		return view, err
 	}
-	if saved > 0 {
-		view, est = withAnchorShift(next, saved), est-saved
-		slog.Info("context offloaded", "session", sessionOf(ctx), "saved_tokens", saved, "tokens", est)
+	if stats.Changed {
+		view = applyOffload(next, stats)
+		slog.Info("context offloaded", "session", sessionOf(ctx), "saved_tokens", stats.Saved,
+			"offloaded", len(stats.Offloaded), "cleared", len(stats.Cleared),
+			"tokens", Estimate(view, c.cfg.Overhead))
 	}
+	est := Estimate(view, c.cfg.Overhead)
 	if est < c.cfg.CompactLine() {
+		c.logLedger(ctx, view, stats)
 		return view, nil
+	}
+	if !c.cfg.Auto {
+		c.logLedger(ctx, view, stats)
+		return view, c.blockIfFull(est)
 	}
 	st, err := c.loadState(ctx)
 	if err != nil {
 		return view, err
 	}
 	if st.Failures >= maxFailures {
+		c.logLedger(ctx, view, stats)
 		return view, c.blockIfFull(est)
 	}
 	if next, err = c.runSummary(ctx, view, st, "auto", ""); err != nil {
+		c.logLedger(ctx, view, stats)
 		if ctx.Err() != nil {
 			return view, ctx.Err()
 		}
 		return view, c.blockIfFull(est)
 	}
+	c.logLedger(ctx, next, stats)
 	return next, nil
 }
 
 // Prime 在子代理启动前对继承快照做无损卸载（plan §4.9）：用量 ≥ 提醒线时
-// 卸载中段，低于提醒线不动。不做摘要——子代理一启动就花一次摘要费用不值。
+// 卸载，低于提醒线不动。不做摘要——子代理一启动就花一次摘要费用不值。
 func (c *Compactor) Prime(ctx context.Context, view []agent.Message) ([]agent.Message, error) {
 	if Estimate(view, c.cfg.Overhead) < c.cfg.ReminderLine() {
 		return view, nil
 	}
-	next, saved, err := c.offload(ctx, view, c.segment(view, false))
+	next, stats, err := c.offload(ctx, view)
 	if err != nil {
 		return view, err
 	}
-	if saved > 0 {
-		slog.Info("subagent start offloaded", "session", sessionOf(ctx), "saved_tokens", saved)
-		return withAnchorShift(next, saved), nil
+	if stats.Changed {
+		slog.Info("subagent start offloaded", "session", sessionOf(ctx), "saved_tokens", stats.Saved)
+		return applyOffload(next, stats), nil
 	}
 	return view, nil
 }
@@ -102,15 +107,23 @@ func (c *Compactor) compact(ctx context.Context, view []agent.Message, reason, e
 	if st.Failures >= maxFailures && reason != "manual" {
 		return view, ErrCircuitOpen
 	}
-	floor := reason == "reactive"
-	next, saved, err := c.offload(ctx, view, c.segment(view, floor))
+	next, stats, err := c.offload(ctx, view)
 	if err != nil {
 		return view, err
 	}
-	if saved > 0 {
-		view = withAnchorShift(next, saved)
+	if stats.Changed {
+		view = applyOffload(next, stats)
 	}
 	return c.runSummary(ctx, view, st, reason, extra)
+}
+
+// applyOffload 采用 offload 返回的视图：只要 Changed（view_clear 已落库）就用
+// next，Saved≤0 的短过期结果换索引同样生效；用量锚点只在真省下 token 时前移。
+func applyOffload(next []agent.Message, stats offloadStats) []agent.Message {
+	if stats.Saved > 0 {
+		return withAnchorShift(next, stats.Saved)
+	}
+	return next
 }
 
 // runSummary 执行一次摘要并维护熔断计数：失败 +1，成功清零。失败时返回原视图。
@@ -248,7 +261,7 @@ func withAnchorShift(view []agent.Message, saved int) []agent.Message {
 }
 
 func failureClass(err error) string {
-	for _, e := range []error{errSummaryCall, errUnparsable, errIneffective} {
+	for _, e := range []error{errSummaryCall, errUnparsable, errFabricated, errIneffective} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}

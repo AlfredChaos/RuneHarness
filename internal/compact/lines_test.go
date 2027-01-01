@@ -8,34 +8,51 @@ import (
 	"runeharness/internal/agent"
 )
 
-// 压缩线：frac=0 走旧线 W−33K；frac>0 取 min(W−33K, ⌊W×frac⌋)；
-// tokens>0 再取绝对预算（1M 窗口下占比线 500K 不可达，预算才起作用）。
-// W=80K frac=0.5 → 40K，且 提醒(24K) < 压缩(40K) < 阻断(60K) 次序成立。
-func TestCompactLineFrac(t *testing.T) {
+// 压缩线：窗口的 20%，夹在 150–250K（1M 窗口 → 200,000，提醒线 = 压缩线 −
+// 20K = 180,000）；小窗口受 W−36K 封顶（四段预留 56K + 提醒线 −20K），于是
+// 提醒线 ≤ W−56K，四段预留 56K 与 MinWindow 64K 在小窗口也完整保留，三条线
+// 次序 提醒 < 压缩 < 阻断 恒成立。
+func TestCompactLines(t *testing.T) {
+	if MinWindow != 64_000 {
+		t.Fatalf("MinWindow = %d, want 64000", MinWindow)
+	}
+	if got := reserveSummary + reserveBuffer + reserveUser + reserveRemind; got != 56_000 {
+		t.Fatalf("four-part reserve = %d, want 56000", got)
+	}
 	cases := []struct {
-		name   string
-		window int
-		frac   float64
-		tokens int
-		want   int
+		name                           string
+		window, compact, remind, block int
 	}{
-		{"frac 0 keeps old line", 128_000, 0, 0, 95_000},
-		{"1M window frac .5 → 500K", 1_000_000, 0.5, 0, 500_000},
-		{"80K window frac .5 → 40K", 80_000, 0.5, 0, 40_000},
-		{"frac too high falls back to old line", 80_000, 0.99, 0, 47_000},
-		{"1M window absolute budget wins", 1_000_000, 0.5, 80_000, 80_000},
-		{"budget above frac line is ignored", 80_000, 0.5, 70_000, 40_000},
+		{"1M window → 20% = 200K, remind 180K", 1_000_000, 200_000, 180_000, 980_000},
+		{"2M window clamps to 250K", 2_000_000, 250_000, 230_000, 1_980_000},
+		{"750K window → 150K lower bound", 750_000, 150_000, 130_000, 730_000},
+		{"700K window clamps up to 150K", 700_000, 150_000, 130_000, 680_000},
+		{"128K window capped so reminder = W−56K", 128_000, 92_000, 72_000, 108_000},
+		{"80K window capped so reminder = W−56K", 80_000, 44_000, 24_000, 60_000},
+		{"MinWindow", MinWindow, 28_000, 8_000, 44_000},
 	}
 	for _, tc := range cases {
-		c := Config{Window: tc.window, CompactFrac: tc.frac, CompactTokens: tc.tokens}
-		if got := c.CompactLine(); got != tc.want {
-			t.Fatalf("%s: CompactLine = %d, want %d", tc.name, got, tc.want)
+		c := Config{Window: tc.window}
+		if got := c.CompactLine(); got != tc.compact {
+			t.Errorf("%s: CompactLine = %d, want %d", tc.name, got, tc.compact)
 		}
-	}
-	c := Config{Window: 80_000, CompactFrac: 0.5}
-	if !(c.ReminderLine() < c.CompactLine() && c.CompactLine() < c.BlockLine()) {
-		t.Fatalf("line order broken: remind=%d compact=%d block=%d",
-			c.ReminderLine(), c.CompactLine(), c.BlockLine())
+		if got := c.ReminderLine(); got != tc.remind {
+			t.Errorf("%s: ReminderLine = %d, want %d", tc.name, got, tc.remind)
+		}
+		if got := c.BlockLine(); got != tc.block {
+			t.Errorf("%s: BlockLine = %d, want %d", tc.name, got, tc.block)
+		}
+		if !(c.ReminderLine() < c.CompactLine() && c.CompactLine() < c.BlockLine()) {
+			t.Errorf("%s: line order broken: remind=%d compact=%d block=%d",
+				tc.name, c.ReminderLine(), c.CompactLine(), c.BlockLine())
+		}
+		if c.ReminderLine() > c.Window-56_000 {
+			t.Errorf("%s: reminder %d exceeds W−56K (%d): four-part reserve not kept",
+				tc.name, c.ReminderLine(), c.Window-56_000)
+		}
+		if c.Window >= 300_000 && c.ReminderLine() > c.Window-56_000 {
+			t.Errorf("%s: large window must keep 56K reserve above reminder", tc.name)
+		}
 	}
 }
 
@@ -139,17 +156,18 @@ func TestRenderInputClipsOversizedEvent(t *testing.T) {
 }
 
 // 压缩后最坏体积 = system + 工具 + 摘要上限 + 尾部预算（+ 首部预算）。
-// bot 口径（80K 线、无首部）：system 6K 时余量充足；system 涨到 30K 以上
-// 超过压缩线 80%，应告警——再涨就会让压缩无效、熔断。
+// 验收口径（#17）：1M 窗口下 system 9.4K + 工具 2K + 摘要 8K + 尾部 40K ≈
+// 59.4K（不计工具清单 57K），占 200K 压缩线的 29%；system 涨到 175K 以上
+// 才超过压缩线的 80%，应告警——再涨就会让压缩无效、熔断。
 func TestPostBudgetHeadroom(t *testing.T) {
-	c := Config{Window: 1_000_000, CompactFrac: 0.5, CompactTokens: 80_000, HeadMessages: -1, Overhead: 2_000}
-	if got := c.WorstPostTokens(6_000); got != 6_000+2_000+8_000+40_000 {
+	c := Config{Window: 1_000_000, HeadMessages: -1, Overhead: 2_000}
+	if got := c.WorstPostTokens(9_400); got != 9_400+2_000+8_000+40_000 {
 		t.Fatalf("WorstPostTokens = %d", got)
 	}
-	if r := c.PostBudgetRatio(6_000); r > WarnRatio {
-		t.Fatalf("typical bot system should have headroom, ratio=%.2f", r)
+	if r := c.PostBudgetRatio(9_400); r < 0.25 || r > 0.32 {
+		t.Fatalf("post-compaction view should be ~29%% of the 200K line, ratio=%.3f", r)
 	}
-	if r := c.PostBudgetRatio(20_000); r <= WarnRatio {
+	if r := c.PostBudgetRatio(175_000); r <= WarnRatio {
 		t.Fatalf("bloated system should trip the warning, ratio=%.2f", r)
 	}
 	pinned := c
