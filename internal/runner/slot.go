@@ -661,34 +661,19 @@ func (m *Manager) Subscribe(ctx context.Context, key ChatKey, since int64) (<-ch
 	if err != nil {
 		return nil, 0, err
 	}
+	// 先注册 live 订阅再读存量：两者之间追加的事件会同时出现在存量与
+	// 唤醒里，follower 按游标去重，不会漏也不会重复。
+	live, _, unsub := s.ledger.Subscribe()
 	events, latest, err := s.ledger.Since(since)
 	if err != nil {
+		unsub()
 		return nil, 0, err
 	}
-	live, unsub := s.ledger.Subscribe()
-	out := make(chan Event, 256)
-	go func() {
-		defer unsub()
-		defer close(out)
-		for _, ev := range events {
-			out <- ev
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case ev, ok := <-live:
-				if !ok {
-					return
-				}
-				select {
-				case out <- ev:
-				default:
-				}
-			}
-		}
-	}()
-	return out, latest, nil
+	next := latest + 1
+	if len(events) > 0 {
+		next = events[len(events)-1].Seq + 1
+	}
+	return followLedger(ctx, s.ledger, live, unsub, next, events), latest, nil
 }
 
 // SubscribeLive 只转发订阅建立之后产生的事件，不回放账本存量。
@@ -701,28 +686,59 @@ func (m *Manager) SubscribeLive(ctx context.Context, key ChatKey) (<-chan Event,
 	if err != nil {
 		return nil, 0, err
 	}
-	live, unsub := s.ledger.Subscribe()
-	latest := s.ledger.Latest()
+	live, latest, unsub := s.ledger.Subscribe()
+	return followLedger(ctx, s.ledger, live, unsub, latest+1, nil), latest, nil
+}
+
+// followLedger 以游标无丢失地把账本事件转发到 out：live 只是唤醒信号
+// （Append 非阻塞合并，不携带事件），每次唤醒都按 Since(next) 拉取
+// [next, ∞) 并推进游标。消费端慢时 out 的阻塞发送是预期背压；若游标
+// 已被环覆盖（ErrLag），关闭 out 终止订阅，让上游重连并重拉历史，绝不
+// 静默丢帧。
+func followLedger(ctx context.Context, ledger *Ledger, live <-chan struct{}, unsub func(), next int64, initial []Event) <-chan Event {
 	out := make(chan Event, 256)
 	go func() {
 		defer unsub()
 		defer close(out)
+		send := func(ev Event) bool {
+			select {
+			case out <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for _, ev := range initial {
+			if !send(ev) {
+				return
+			}
+			next = ev.Seq + 1
+		}
 		for {
+			events, _, err := ledger.Since(next)
+			if err != nil {
+				return // ErrLag：环已覆盖游标，无法无丢失续传 → 终止
+			}
+			for _, ev := range events {
+				if ev.Seq < next {
+					continue
+				}
+				if !send(ev) {
+					return
+				}
+				next = ev.Seq + 1
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case ev, ok := <-live:
+			case _, ok := <-live:
 				if !ok {
 					return
-				}
-				select {
-				case out <- ev:
-				default: // 慢消费者丢帧，读端按 seq 间隙自检（与 Subscribe 一致）
 				}
 			}
 		}
 	}()
-	return out, latest, nil
+	return out
 }
 
 // ActiveChat 报告该 (tenant, channel, chat_id) 下是否有任一槽位在跑或排队。

@@ -94,10 +94,10 @@ const defaultLedgerCap = 2000
 type Ledger struct {
 	mu     sync.Mutex
 	cap    int
-	buf    []Event // 环形缓冲，head = (startSeq-1) % cap
-	start  int64   // 已分配的最小 seq（首条 = 1）
-	next   int64   // 下一条要分配的 seq
-	subs   map[int]chan Event
+	buf    []Event               // 环形缓冲，head = (startSeq-1) % cap
+	start  int64                 // 已分配的最小 seq（首条 = 1）
+	next   int64                 // 下一条要分配的 seq
+	subs   map[int]chan struct{} // 仅作唤醒信号（cap 1，可合并），事件本身按游标从 buf 拉
 	nextID int
 	closed bool
 }
@@ -109,7 +109,7 @@ func NewLedger(cap int) *Ledger {
 	}
 	// start 是"buffer 最老事件的 seq"：空 buffer 视为 1（首条将分配的），
 	// 溢出推进时 head() 才不出现负下标。
-	return &Ledger{cap: cap, start: 1, next: 1, subs: map[int]chan Event{}}
+	return &Ledger{cap: cap, start: 1, next: 1, subs: map[int]chan struct{}{}}
 }
 
 // Append 追加一条事件并广播给所有订阅者。返回分配的 seq。
@@ -129,10 +129,12 @@ func (l *Ledger) Append(ev Event) int64 {
 	} else {
 		l.buf = append(l.buf, ev)
 	}
+	// 只发唤醒信号（cap 1，非阻塞合并）：不携带事件，读端凭游标从 buf
+	// 拉取，所以不背压 ledger，也不会因缓冲满而丢掉"最后一条"通知。
 	for _, ch := range l.subs {
 		select {
-		case ch <- ev:
-		default: // 慢消费者丢帧；读端靠 seq 间隙自检，不背压 ledger
+		case ch <- struct{}{}:
+		default:
 		}
 	}
 	return ev.Seq
@@ -183,16 +185,18 @@ func (l *Ledger) ordered() []Event {
 	return out
 }
 
-// Subscribe 返回一个接收 Append 后 live 事件的 channel；cap 满了丢帧，
-// 读端按 seq 间隙自检。调用 Unsubscribe 或 Ledger.Close 停止。
-func (l *Ledger) Subscribe() (ch <-chan Event, unsubscribe func()) {
+// Subscribe 注册一个 live 订阅，返回唤醒 channel 与注册时刻的 seq 上界
+// （同一把锁内快照，调用方用 latest+1 当游标不会漏掉中间的事件）。
+// 唤醒 channel 只表示"账本有新内容"，事件须经 Since 按游标读取；调用
+// Unsubscribe 或 Ledger.Close 停止。
+func (l *Ledger) Subscribe() (ch <-chan struct{}, latest int64, unsubscribe func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	id := l.nextID
 	l.nextID++
-	c := make(chan Event, 256)
+	c := make(chan struct{}, 1)
 	l.subs[id] = c
-	return c, func() {
+	return c, l.next - 1, func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		delete(l.subs, id)
