@@ -43,7 +43,8 @@ func seedP2(t *testing.T, m *Memory, ctx context.Context, entries []p2Entry) {
 		if at.IsZero() {
 			at = time.Now()
 		}
-		if _, err := st.db.Exec(`UPDATE memories SET updated_at=? WHERE name=?`, at.Unix(), e.name); err != nil {
+		if _, err := st.db.Exec(`UPDATE memories SET updated_at=?, valid_from=? WHERE name=?`,
+			at.Unix(), at.Unix(), e.name); err != nil {
 			t.Fatal(err)
 		}
 	}

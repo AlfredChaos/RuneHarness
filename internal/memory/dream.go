@@ -401,9 +401,14 @@ func (m *Memory) digest(ctx context.Context, arrears []arrear, allowDelete, dryR
 			if err != nil {
 				return stats, err
 			}
+			// valid_from 取来源消息时间（与 SourceMsgID 同一条消息的
+			// CreatedAt），不让 LLM 猜；模型输出里的 valid_from 字段被忽略。
+			src := batch[len(batch)-1]
+			at := messageTime(src)
 			for i := range ops {
-				ops[i].SourceMsgID = batch[len(batch)-1].ID
+				ops[i].SourceMsgID = src.ID
 				ops[i].SourceSess = sid
+				ops[i].ValidFrom = at
 			}
 			ops = m.validateOps(ctx, ops, allowDelete)
 			if err := m.commitOps(ctx, ops, dryRun, &stats); err != nil {
@@ -458,8 +463,10 @@ func (m *Memory) digestMerged(ctx context.Context, arrears []arrear, allowDelete
 			continue
 		}
 		a := arrears[idx]
+		src := a.rows[len(a.rows)-1]
 		ops[i].SourceSess = a.sess.ID
-		ops[i].SourceMsgID = a.rows[len(a.rows)-1].ID
+		ops[i].SourceMsgID = src.ID
+		ops[i].ValidFrom = messageTime(src)
 		ops[i].SourceTag = ""
 	}
 	ops = m.validateOps(ctx, ops, allowDelete)
@@ -550,15 +557,41 @@ func (m *Memory) extractText(ctx context.Context, sys, user string) ([]Op, error
 // opsContract 是手动提取路径的输出契约段（含 delete——自动路径与退出收尾
 // 走 opsContractNoDelete，并在 validateOps 层再拦一道）。
 const opsContract = `输出契约：只输出一个 JSON 数组，每个元素是一条操作：
-{"op":"upsert|supersede|delete|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","reason":"supersede/delete/merge-into 的理由"}
+{"op":"upsert|supersede|delete|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","supersedes":"被取代的旧条目名（仅新名取代旧条时）","reason":"supersede/delete/merge-into 的理由"}
 - upsert 写新条目或更新同名条目；supersede 处理矛盾更替（新信念替旧信念），reason 必填。
+- 同名 supersede 覆盖旧版（旧正文留在 history）；新名字取代另一条时填 "supersedes":"旧条目名"，旧条自动软失效进 history。
 - description 只写主题不写敏感值。没有值得记的，输出 []。`
 
 // opsContractNoDelete 是自动提取与 tidy 用的输出契约：不列出 delete。
 const opsContractNoDelete = `输出契约：只输出一个 JSON 数组，每个元素是一条操作：
-{"op":"upsert|supersede|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","reason":"supersede/merge-into 的理由"}
+{"op":"upsert|supersede|merge-into","name":"slug","type":"<辞典内类型>","description":"一句话索引","body":"正文","entities":["实体"],"related":["关联记忆名"],"target":"merge-into 的目标名","supersedes":"被取代的旧条目名（仅新名取代旧条时）","reason":"supersede/merge-into 的理由"}
 - upsert 写新条目或更新同名条目；supersede 处理矛盾更替（新信念替旧信念），reason 必填。
+- 同名 supersede 覆盖旧版（旧正文留在 history）；新名字取代另一条时填 "supersedes":"旧条目名"，旧条自动软失效进 history。
 - description 只写主题不写敏感值；不要输出 delete 操作。没有值得记的，输出 []。`
+
+// causalBodyPrompt 是写死的因果事件正文模板（issue #20 §2.7）：决定 /
+// 起因 / 结果 / 状态四段；被推翻时状态改写为「已于 YYYY-MM-DD 被 … 取代」。
+// 同时固定两类记忆的时间规则：状态型只留现行版本，编年型不得改写日期或
+// 合并掉时间（服务端按日期升序渲染）。
+const causalBodyPrompt = `时间与因果（必须遵守）：
+- 日期是结构化数据：不得改写正文里的日期，不得把带日期的条目合并掉时间；相对日期按消息时间戳转成绝对日期。
+- 状态型记忆（现行事实）：只写当前有效版本；被新事实推翻时用 supersede 更替（同名旧版进 history），不得在正文里并列新旧两说。
+- 编年型记忆（事件/故事，如 bond）：正文一行一件，以「- YYYY-MM-DD: …」开头；服务端按日期升序渲染，不得改写日期或合并掉时间。
+- 决定/事件类正文用因果四段模板：
+- YYYY-MM-DD 决定：<一句话决定>
+  起因：<为什么这么做>
+  结果：<产生了什么>
+  状态：生效中（被推翻时改写为「已于 YYYY-MM-DD 被 <新名> 取代」）
+- supersede 新版本时在正文状态段写明取代关系与日期；不得编造会话里没有的日期。`
+
+// messageTime 返回来源消息的时间：CreatedAt（毫秒）→ time.Time；
+// 缺失时回落当前时刻。dream 用它填 Op.ValidFrom，不让 LLM 猜日期。
+func messageTime(m agent.Message) time.Time {
+	if m.CreatedAt > 0 {
+		return time.UnixMilli(m.CreatedAt)
+	}
+	return time.Now()
+}
 
 // batchText 把一批新行拼成候选匹配文本（截断到 candidateTextCap 字符）。
 func batchText(rows []agent.Message) string {
@@ -713,7 +746,8 @@ func (m *Memory) dreamSystem(ctx context.Context, batch string, allowDelete bool
 	} else {
 		b.WriteString(opsContractNoDelete)
 	}
-	b.WriteString("\n- 先对照下方已有记忆清单判重判矛盾：覆盖同一主题但陈述冲突的，用 supersede 更替；\n")
+	b.WriteString("\n" + causalBodyPrompt + "\n")
+	b.WriteString("- 先对照下方已有记忆清单判重判矛盾：覆盖同一主题但陈述冲突的，用 supersede 更替；\n")
 	b.WriteString("  完全重复的陈述不必再写；已有记忆与新信息互补的，upsert 更新同名条目。\n")
 	// 纠正闭环两句（plan §3.2）：常驻规则只许增量生长，说话方式纠正必落辞典。
 	b.WriteString("- upsert 已有条目时，正文应保留旧正文中仍有效的全部规则。\n")
@@ -808,6 +842,10 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 			reject(op, "empty or illegal name")
 			continue
 		}
+		op.Supersedes = CleanName(op.Supersedes)
+		if op.Supersedes == op.Name {
+			op.Supersedes = ""
+		}
 		old, hasOld := oldRows[op.Name]
 		switch op.Kind {
 		case "upsert":
@@ -819,8 +857,20 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 				reject(op, "missing description/body")
 				continue
 			}
+			if op.Supersedes != "" && !exists[op.Supersedes] {
+				reject(op, "supersedes target does not exist")
+				continue
+			}
 		case "supersede":
-			if !exists[op.Name] {
+			// 同名 supersede 覆盖旧版；不同名更替必须显式给 supersedes
+			//（指向一条存在且不同于自己的旧条目）。非空 supersedes 无条件
+			// 校验存在——不因 op.Name 已存在（更新同名条目又声称取代另一条）
+			// 而放过悬空目标。
+			if op.Supersedes != "" && !exists[op.Supersedes] {
+				reject(op, "supersedes target does not exist")
+				continue
+			}
+			if !exists[op.Name] && op.Supersedes == "" {
 				reject(op, "supersede target does not exist")
 				continue
 			}
@@ -870,12 +920,19 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 		// 对齐 ADR-2026-001 的"失效不删"。
 		if op.Kind == "upsert" || op.Kind == "supersede" {
 			newAlways := m.prof.Types[op.Type].AlwaysInject
-			oldAlways := hasOld && alwaysRow(old)
-			if (newAlways || oldAlways) && hasOld && len(old.Body) > 0 &&
-				len(op.Body) < len(old.Body)*shrinkDenyPct/100 {
+			// 守卫基准：同名旧行，以及不同名更替时被 supersedes 指向的旧行。
+			base, hasBase := old, hasOld
+			if op.Supersedes != "" {
+				if so, ok := oldRows[op.Supersedes]; ok {
+					base, hasBase = so, true
+				}
+			}
+			baseAlways := hasBase && alwaysRow(base)
+			if (newAlways || baseAlways) && hasBase && len(base.Body) > 0 &&
+				len(op.Body) < len(base.Body)*shrinkDenyPct/100 {
 				slog.Warn("memory: op rejected by shrink guard", "op", op.Kind, "name", op.Name,
-					"old_bytes", len(old.Body), "new_bytes", len(op.Body),
-					"ratio", fmt.Sprintf("%.2f", float64(len(op.Body))/float64(len(old.Body))))
+					"old_bytes", len(base.Body), "new_bytes", len(op.Body),
+					"ratio", fmt.Sprintf("%.2f", float64(len(op.Body))/float64(len(base.Body))))
 				continue
 			}
 		}
@@ -883,6 +940,9 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 		switch op.Kind {
 		case "upsert", "supersede":
 			exists[op.Name] = true
+			if op.Supersedes != "" {
+				exists[op.Supersedes] = false
+			}
 		case "delete", "merge-into":
 			exists[op.Name] = false
 		}
@@ -893,10 +953,11 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 // tidyContract 是 tidy 的整理口径：带元数据判断先后，不知道先后就保留两条
 // 标 CONFLICT，不删事实行、不编造。
 const tidyContract = `整理规则（必须遵守）：
-- 每条记忆带 updated_at（最后更新时刻）、type、always_inject，据此判断新旧。
+- 每条记忆带 updated_at（最后更新时刻）、valid_from（事实生效日期）、type、always_inject，据此判断新旧。
 - 能判断先后（updated_at 不同）：保留较新的当前值；supersede 时在正文里记录旧值与其日期（如 "YYYY-MM-DD 旧值：…"），reason 写明依据。
+- 不得改写正文里的日期，不得把编年型（事件/故事）的条目合并掉时间：编年条目按日期保留，不能合并掉任何一天。
 - 不能判断先后（updated_at 相同或证据不足）：两条都保留，不要 supersede/merge-into；在两条正文里各追加一行 "CONFLICT: 与 <另一条 name> 冲突（<日期>）"。
-- 不得删除任何事实行，不得编造原文没有的事实；merge-into 只在目标正文完整保留来源的全部事实时使用。
+- 不得删除任何事实行，不得编造原文没有的事实；merge-into 只在目标正文完整保留来源的全部事实（含日期）时使用。
 - 不要输出 delete 操作。`
 
 // tidy 是 dream 的第二段：把全部正文（带 updated_at/type/always_inject 元数据）
@@ -909,18 +970,19 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 		return 0, nil
 	}
 	var b strings.Builder
-	b.WriteString("以下是当前全部记忆（每条带 updated_at / type / always_inject 元数据）。" +
+	b.WriteString("以下是当前全部记忆（每条带 updated_at / valid_from / type / always_inject 元数据）。" +
 		"找出重复、互相矛盾或已过时的条目：\n" +
 		"supersede 把合并后的内容写进保留条目（reason 说明合并了什么），\n" +
 		"merge-into 删除被并入的来源条目（target 指保留条目）。无需合并就输出 []。\n\n")
 	for _, r := range rows {
-		fmt.Fprintf(&b, "<memory name=%q type=%q always_inject=%t updated_at=%q>\n%s\n</memory>\n\n",
+		body := m.bodyText(r)
+		fmt.Fprintf(&b, "<memory name=%q type=%q always_inject=%t updated_at=%q valid_from=%q>\n%s\n</memory>\n\n",
 			r.Name, r.Type, m.prof.Types[r.Type].AlwaysInject,
-			r.UpdatedAt.Format(time.RFC3339), r.Body)
+			r.UpdatedAt.Format(time.RFC3339), dateOrUnknown(effectiveValidFrom(r.ValidFrom, r.UpdatedAt)), body)
 	}
 	resp, err := m.llm.Chat(ctx, []agent.Message{
 		{Role: agent.RoleSystem, Content: "你是记忆整理器。今天是 " + time.Now().Format("2006-01-02") + "。\n\n" +
-			tidyContract + "\n" + opsContractNoDelete},
+			tidyContract + "\n" + causalBodyPrompt + "\n" + opsContractNoDelete},
 		{Role: agent.RoleUser, Content: b.String()},
 	}, nil, nil)
 	if err != nil {
@@ -931,6 +993,9 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 	if len(ops) == 0 {
 		return 0, nil
 	}
+	// 整理没有新的源消息：生效时刻继承原条目（不能让零值在 ApplyOps 回落
+	// 成整理当天，否则「现行 · YYYY-MM-DD 起」与旧条失效日期被改写）。
+	inheritTidyValidFrom(ops, rows)
 	n := 0
 	for _, op := range ops {
 		if op.Kind == "merge-into" || op.Kind == "delete" {
@@ -945,6 +1010,36 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 		return 0, nil
 	}
 	return n, nil
+}
+
+// inheritTidyValidFrom 为 tidy 的写操作补回原条目的有效时间：整理是对已有
+// 条目的合并/清洗，没有新的源消息，不能把「现行 · YYYY-MM-DD 起」或旧条
+// 的失效日期重置成整理当天。优先取同名原条目的 valid_from，跨名 supersede
+// 时取被取代条目的；老数据 valid_from=0 时回落展示口径的 updated_at（与
+// effectiveValidFrom 一致），避免零值在 ApplyOps 里回落成现在。真正新建
+// 且没有来源的条目留给 ApplyOps 回落写入时刻。
+func inheritTidyValidFrom(ops []Op, rows []Row) {
+	byName := make(map[string]Row, len(rows))
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind != "upsert" && op.Kind != "supersede" && op.Kind != "update" {
+			continue
+		}
+		if !op.ValidFrom.IsZero() {
+			continue
+		}
+		src, ok := byName[op.Name]
+		if !ok && op.Supersedes != "" {
+			src, ok = byName[op.Supersedes]
+		}
+		if !ok {
+			continue
+		}
+		op.ValidFrom = effectiveValidFrom(src.ValidFrom, src.UpdatedAt)
+	}
 }
 
 func (m *Memory) bumpFailures(ctx context.Context) {

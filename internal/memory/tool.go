@@ -270,25 +270,61 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) 
 }
 
 // read 按名取正文；单次结果 ≤readResultRunes 字，超长用 offset 分页。
+// 已被取代（superseded）的旧条目仍可读，但头部标「已取代」、末尾强制追加
+// ⚠ 告警指向当前有效版本（只认结构化 supersedes 链上的现行 successor）；
+// 被 forget 的条目、或 successor 已被删除的旧条不可读（隐私语义不变）。
 func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 	name := CleanName(in.Name)
 	if name == "" {
 		return "", false, fmt.Errorf("name is required")
 	}
 	r, err := t.m.store.Get(ctx, name)
-	if errors.Is(err, ErrNotFound) || (err == nil && r.Invalid()) {
+	if errors.Is(err, ErrNotFound) {
 		return "no such memory: " + name +
 			" (not in the index; trust the index and do not guess)", true, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	out, err := renderReadPage(r, in.Offset)
-	if err == nil {
+	by := ""
+	if r.Invalid() {
+		by = t.m.supersededBy(ctx, r)
+		if by == "" {
+			return "no such memory: " + name +
+				" (not in the index; trust the index and do not guess)", true, nil
+		}
+	}
+	out, err := renderReadPage(r, in.Offset, t.m.prof.IsChronicle(r.Type), by)
+	if err == nil && !r.Invalid() {
 		// 读命中记使用信号：read_count+1、last_accessed=now（dream 决策用）。
+		// 已被取代的旧版 READ 不算使用信号，避免复活旧信念。
 		t.m.noteUsage(ctx, []string{name}, true)
 	}
 	return out, false, err
+}
+
+// supersededBy 沿结构化 supersedes 反向边找 name 的现行取代版本：先找直接
+// 取代者，若它自己也被更替（A←B←C 链）则继续上行；任一环被删除（没有
+// 当前有效版本）或链断都返回 ""。只看 supersedes 列，不解析自由文本
+// invalidated_reason——forget 的 reason 由调用方提供，可伪造 "superseded by"
+// 前缀，信任它会让 forgotten 条目被重新读出。
+func (m *Memory) supersededBy(ctx context.Context, r Row) string {
+	cur := r.Name
+	for range 16 {
+		by, err := m.store.SupersededBy(ctx, cur)
+		if err != nil || by == "" {
+			return ""
+		}
+		next, err := m.store.Get(ctx, by)
+		if err != nil {
+			return "" // 取代者已被删除：无当前有效版本
+		}
+		if !next.Invalid() {
+			return next.Name
+		}
+		cur = next.Name
+	}
+	return ""
 }
 
 // relatedLine 是 read 结果末尾的相关链接段：「相关：a, b」。related 逐项
@@ -301,19 +337,25 @@ func relatedLine(related []string) string {
 	return "\n\n相关：" + strings.Join(rels, ", ")
 }
 
-// renderReadPage 渲染一页正文：整条结果（头部+正文+分页提示+相关链接）
-// 不超过 readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。相关链接只在
-// 最后一页追加，且所有分支（空正文、短正文、offset 越界）都受同一预算约束；
-// 链接段最多占预算一半，极端 related 列表不得挤掉正文。
-func renderReadPage(r Row, offset int) (string, error) {
+// renderReadPage 渲染一页正文：整条结果（头部元数据+正文+分页提示+相关链接+
+// 已取代告警）不超过 readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。
+// 头部带更新时间/现行或已取代状态/取代关系；编年型正文由服务端按日期升序。
+// 已被取代时末尾强制追加 ⚠ 告警（每一页都带，预算里先扣掉，永不被截掉）。
+func renderReadPage(r Row, offset int, chronicle bool, supersededBy string) (string, error) {
 	if offset < 0 {
 		return "", fmt.Errorf("offset must be >= 0")
 	}
-	body := []rune(r.Body)
+	raw := r.Body
+	if chronicle {
+		raw = sortChronicleBody(raw)
+	}
+	body := []rune(raw)
 	total := len(body)
-	head := fmt.Sprintf("[%s] %s — %s\n\n", r.Type, r.Name, r.Descr)
+	head := readHeader(r, chronicle, raw)
+	warn := supersededWarning(r, supersededBy)
 	headN := utf8.RuneCountInString(head)
-	budget := readResultRunes - headN
+	warnN := utf8.RuneCountInString(warn)
+	budget := readResultRunes - headN - warnN
 	if budget <= 0 {
 		return "", fmt.Errorf("memory entry header exceeds %d chars", readResultRunes)
 	}
@@ -336,22 +378,22 @@ func renderReadPage(r Row, offset int) (string, error) {
 	if offset >= total {
 		if total == 0 {
 			trimmed := strings.TrimRight(head, "\n")
-			return trimmed + fitLinks(readResultRunes-utf8.RuneCountInString(trimmed)), nil
+			return trimmed + fitLinks(readResultRunes-utf8.RuneCountInString(trimmed)-warnN) + warn, nil
 		}
 		tail := fmt.Sprintf("(end of body; total %d chars)", total)
 		if tailN := utf8.RuneCountInString(tail); tailN > budget {
 			tail = clipRunes(tail, budget)
 		}
 		tailN := utf8.RuneCountInString(tail)
-		return head + tail + fitLinks(budget-tailN), nil
+		return head + tail + fitLinks(budget-tailN) + warn, nil
 	}
 	// 末页：剩余正文 + 相关链接一并装下。
 	if total-offset+linksN <= budget {
-		return head + string(body[offset:total]) + links, nil
+		return head + string(body[offset:total]) + links + warn, nil
 	}
 	// 剩余正文装得下、但加上链接超预算：正文优先，链接按剩余预算截断。
 	if total-offset <= budget {
-		return head + string(body[offset:total]) + fitLinks(budget-(total-offset)), nil
+		return head + string(body[offset:total]) + fitLinks(budget-(total-offset)) + warn, nil
 	}
 	// 非末页：留出 [more: offset=N of M chars] 脚注，末页才带相关链接。
 	end := min(offset+budget, total-1)
@@ -371,7 +413,7 @@ func renderReadPage(r Row, offset int) (string, error) {
 		end = next
 	}
 	return head + string(body[offset:end]) +
-		fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total), nil
+		fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total) + warn, nil
 }
 
 // clipRunes 把 s 截到至多 n 个 rune，截断时以 … 结尾。
@@ -404,7 +446,7 @@ func (t memTool) about(ctx context.Context, in toolArgs) (string, error) {
 	var b strings.Builder
 	for _, r := range rows {
 		fmt.Fprintf(&b, "- [%s] %s — %s\n  %s\n", r.Type, r.Name, r.Descr,
-			strings.ReplaceAll(clip(r.Body, 400), "\n", "\n  "))
+			strings.ReplaceAll(clip(t.m.bodyText(r), 400), "\n", "\n  "))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }
@@ -419,9 +461,25 @@ func (t memTool) history(ctx context.Context, in toolArgs) (string, error) {
 		return "no history for " + name, nil
 	}
 	var b strings.Builder
-	for _, c := range changes {
-		fmt.Fprintf(&b, "- #%d %s %s (%s) %s\n", c.ID, c.At.Format("2006-01-02 15:04"),
-			c.Op, c.Sess, c.Reason)
+	// 取代关系：本条现行版本取代了哪条旧记忆（旧版只在 history/告警 read 里）。
+	if row, err := t.m.store.Get(ctx, name); err == nil && row.Supersedes != "" {
+		fmt.Fprintf(&b, "取代：%s\n", row.Supersedes)
+	}
+	// 按时间线（旧→新）列出每一版：版本号、log id、有效时间（取日志
+	// valid_from，与 read/index 的生效/失效日期一致；老日志回落写入时刻）、
+	// op、旧→新、reason。
+	for i := len(changes) - 1; i >= 0; i-- {
+		c := changes[i]
+		when := c.ValidFrom
+		if when.IsZero() {
+			when = c.At
+		}
+		fmt.Fprintf(&b, "- v%d #%d %s %s (%s) %s\n", len(changes)-i, c.ID,
+			when.Format("2006-01-02 15:04"), c.Op, c.Sess, c.Reason)
+		if c.OldBody != "" || c.NewBody != "" {
+			fmt.Fprintf(&b, "  旧→新：%s → %s\n",
+				clipOneLine(c.OldBody, 80), clipOneLine(c.NewBody, 80))
+		}
 	}
 	// 复验流水（memory_verify）：判定 + 一句依据，供人工回看/回放。
 	if vers, err := t.m.store.VerifyLog(ctx, name, 10); err == nil {

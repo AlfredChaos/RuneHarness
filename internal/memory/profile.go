@@ -6,6 +6,7 @@ type TypeDef struct {
 	Save         string // 存什么 / 什么才值得存
 	Body         string // 正文写作口径
 	AlwaysInject bool   // 正文是否随启动注入常驻
+	Chronicle    bool   // 编年型（事件/故事）：正文按日期升序渲染，索引给最新事件日期
 }
 
 // DreamCfg 是 dream 消化器的节奏参数。ticker 间隔是固定心跳（只管检查），
@@ -56,6 +57,12 @@ type Profile struct {
 func (p Profile) ValidType(t string) bool {
 	_, ok := p.Types[t]
 	return ok
+}
+
+// IsChronicle 报告类型是否是编年型（事件/故事）：编年型正文一行一件、
+// 服务端按日期升序渲染，索引只给最新事件日期；其余类型按状态型处理。
+func (p Profile) IsChronicle(t string) bool {
+	return p.Types[t].Chronicle
 }
 
 // builtin 是内置画像表。coding 的辞典对齐 Claude Code 的 user/feedback/
@@ -124,6 +131,7 @@ var builtin = map[string]Profile{
 				Body: "事件名 / 绝对时间 / 起因 / 经过 / 结果 / 影响——" +
 					"六段结构，缺段写 \"未知\"",
 				AlwaysInject: true,
+				Chronicle:    true,
 			},
 			"expression": {
 				Desc: "表达方式：称呼、语言风格、emoji 习惯、节奏",

@@ -55,6 +55,7 @@ func TestVerifyManualCorrectKeepsOldValueReplayable(t *testing.T) {
 	if err := m.store.ApplyOps(ctx, []Op{{
 		Kind: "upsert", Name: "user-likes-apples", Type: "user",
 		Descr: "喜欢吃苹果", Body: oldBody, SourceMsgID: 2,
+		ValidFrom: time.Date(2026, 12, 20, 9, 0, 0, 0, time.Local),
 	}}, "s1"); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +78,9 @@ func TestVerifyManualCorrectKeepsOldValueReplayable(t *testing.T) {
 	r, err := m.store.Get(ctx, "user-likes-apples")
 	if err != nil || r.Body != newBody || r.Descr != "控糖后不吃苹果" {
 		t.Fatalf("corrected row=%+v err=%v", r, err)
+	}
+	if r.ValidFrom.Format("2006-01-02") != "2026-12-20" {
+		t.Fatalf("verify correction must keep effective time 2026-12-20, got %v", r.ValidFrom)
 	}
 	hist, _ := m.store.History(ctx, "user-likes-apples")
 	if len(hist) != 2 || hist[0].Op != "supersede" || hist[0].OldBody != oldBody {

@@ -15,7 +15,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 4
+const schemaVersion = 5
 
 // ErrNotFound 表示目标记忆不存在。
 var ErrNotFound = errors.New("memory: not found")
@@ -133,6 +133,19 @@ func (s *store) migrate() error {
 			return err
 		}
 	}
+	// v5：时效与因果（issue #20）。valid_from 是事实生效时刻（取源消息时间，
+	// 不让 LLM 猜）；supersedes 是本条取代的旧条目名。invalid_at（0=现行）在
+	// v3 已加，旧版失效时间与取代关系由此可查。memory_log.valid_from 让
+	// history 展示每版的实际有效时刻，而非日志写入时刻。
+	for _, c := range [][3]string{
+		{"memories", "valid_from", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "supersedes", "TEXT NOT NULL DEFAULT ''"},
+		{"memory_log", "valid_from", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := addColumnIfMissing(tx, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS memory_verify (
 			id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,7 +217,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), related, updated_at,
-		        last_accessed, read_count, last_verified FROM memories
+		        last_accessed, read_count, last_verified, valid_from, body FROM memories
 		 WHERE tenant_id=? AND space=? AND invalid_at=0 ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
 		return nil, err
@@ -213,15 +226,20 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	var out []Header
 	for rows.Next() {
 		var h Header
-		var rels string
-		var at, la, lv int64
+		var rels, body string
+		var at, la, lv, vf int64
 		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &rels, &at,
-			&la, &h.ReadCount, &lv); err != nil {
+			&la, &h.ReadCount, &lv, &vf, &body); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(rels), &h.Related)
 		h.UpdatedAt = time.Unix(at, 0)
 		h.LastAccessed, h.LastVerified = unixTime(la), unixTime(lv)
+		h.ValidFrom = unixTime(vf)
+		h.Chronicle = s.prof.IsChronicle(h.Type)
+		if h.Chronicle {
+			h.LatestDate = latestChronicleDate(body)
+		}
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -235,15 +253,15 @@ func unixTime(sec int64) time.Time {
 	return time.Unix(sec, 0)
 }
 
-const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason, last_accessed, read_count, last_verified`
+const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason, last_accessed, read_count, last_verified, valid_from, supersedes`
 
 func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 	var r Row
 	var ents, rels string
-	var cAt, uAt, invAt, la, lv int64
+	var cAt, uAt, invAt, la, lv, vf int64
 	if err := sc.Scan(&r.Name, &r.Type, &r.Descr, &r.Body, &ents, &rels,
 		&r.SourceSess, &cAt, &uAt, &invAt, &r.InvalidReason,
-		&la, &r.ReadCount, &lv); err != nil {
+		&la, &r.ReadCount, &lv, &vf, &r.Supersedes); err != nil {
 		return Row{}, err
 	}
 	_ = json.Unmarshal([]byte(ents), &r.Entities)
@@ -253,6 +271,7 @@ func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 		r.InvalidAt = time.Unix(invAt, 0)
 	}
 	r.LastAccessed, r.LastVerified = unixTime(la), unixTime(lv)
+	r.ValidFrom = unixTime(vf)
 	return r, nil
 }
 
@@ -268,6 +287,26 @@ func (s *store) Get(ctx context.Context, name string) (Row, error) {
 		return Row{}, ErrNotFound
 	}
 	return r, err
+}
+
+// SupersededBy 返回直接取代 name 的条目名（supersedes 反向边，结构化字段，
+// 不解析自由文本 reason）。取代者自己后来被更替时仍返回它——调用方沿链
+// 走到现行版本。没有条目指向 name 时返回 ""。
+func (s *store) SupersededBy(ctx context.Context, name string) (string, error) {
+	t, sp, err := s.keyOf(ctx)
+	if err != nil {
+		return "", err
+	}
+	var by string
+	err = s.db.QueryRowContext(ctx,
+		`SELECT name FROM memories
+		 WHERE tenant_id=? AND space=? AND supersedes=?
+		 ORDER BY CASE WHEN invalid_at=0 THEN 0 ELSE 1 END, updated_at DESC, name
+		 LIMIT 1`, t, sp, name).Scan(&by)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return by, err
 }
 
 func (s *store) BodiesOf(ctx context.Context, types []string) ([]Row, error) {
@@ -341,14 +380,14 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	logIt := func(op Op, oldBody, srcSess string) error {
+	logIt := func(op Op, oldBody, srcSess string, validFrom int64) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO memory_log
 			 (tenant_id, space, name, op, old_body, new_body, reason, sess,
-			  source_msg_id, created_at)
-			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			  source_msg_id, created_at, valid_from)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 			t, sp, op.Name, op.Kind, oldBody, op.Body, op.Reason, srcSess,
-			op.SourceMsgID, now)
+			op.SourceMsgID, now, validFrom)
 		return err
 	}
 	oldBody := func(name string) string {
@@ -374,21 +413,60 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 			old := oldBody(name)
 			ents, _ := json.Marshal(op.Entities)
 			rels, _ := json.Marshal(op.Related)
+			// valid_from 取源消息时间（op.ValidFrom，由 dream 注入）；缺省回落
+			// 写入时刻。同名 supersede 的旧版留在 memory_log，不同名更替用
+			// supersedes 列指向被取代的旧条目（同名为空）。
+			vf := now
+			if !op.ValidFrom.IsZero() {
+				vf = op.ValidFrom.Unix()
+			}
+			sup := CleanName(op.Supersedes)
+			if sup == name {
+				sup = ""
+			}
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO memories
 				 (tenant_id, space, name, type, descr, body, entities, related,
-				  source_sess, created_at, updated_at)
-				 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+				  source_sess, created_at, updated_at, valid_from, supersedes)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 				 ON CONFLICT(tenant_id, space, name) DO UPDATE SET
 				  type=excluded.type, descr=excluded.descr, body=excluded.body,
 				  entities=excluded.entities, related=excluded.related,
 				  source_sess=excluded.source_sess, updated_at=excluded.updated_at,
+				  valid_from=excluded.valid_from,
+				  supersedes=CASE WHEN excluded.supersedes<>'' THEN excluded.supersedes ELSE supersedes END,
 				  invalid_at=0, invalidated_reason=''`,
 				t, sp, name, op.Type, op.Descr, op.Body,
-				string(ents), string(rels), srcSess, now, now); err != nil {
+				string(ents), string(rels), srcSess, now, now, vf, sup); err != nil {
 				return err
 			}
-			if err := logIt(op, old, srcSess); err != nil {
+			// 不同名更替：新条 supersedes 指向旧条，旧条在同一事务内软失效
+			// 并落一条 invalidate 流水（因果链：旧→新、何时失效都在库）。
+			// 目标缺失或已非现行（UPDATE 影响 0 行）一律报错回滚，不接受
+			// 悬空 supersedes 或重复失效。
+			if sup != "" {
+				oldSup := oldBody(sup)
+				res, err := tx.ExecContext(ctx,
+					`UPDATE memories SET invalid_at=?, invalidated_reason=?, updated_at=?
+					 WHERE tenant_id=? AND space=? AND name=? AND invalid_at=0`,
+					vf, "superseded by "+name+": "+op.Reason, now, t, sp, sup)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n == 0 {
+					return fmt.Errorf("memory: supersede %q by %q: target missing or not current", sup, name)
+				}
+				inv := Op{Kind: "invalidate", Name: sup,
+					Reason: "superseded by " + name + ": " + op.Reason}
+				if err := logIt(inv, oldSup, srcSess, vf); err != nil {
+					return err
+				}
+			}
+			if err := logIt(op, old, srcSess, vf); err != nil {
 				return err
 			}
 		case "invalidate":
@@ -404,7 +482,7 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				return fmt.Errorf("memory: invalidate %q: %w", name, ErrNotFound)
 			}
 			op.Body = ""
-			if err := logIt(op, old, srcSess); err != nil {
+			if err := logIt(op, old, srcSess, now); err != nil {
 				return err
 			}
 		case "delete", "merge-into":
@@ -414,7 +492,7 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 				t, sp, name); err != nil {
 				return err
 			}
-			if err := logIt(op, old, srcSess); err != nil {
+			if err := logIt(op, old, srcSess, now); err != nil {
 				return err
 			}
 		default:
@@ -430,7 +508,7 @@ func (s *store) History(ctx context.Context, name string) ([]Change, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, op, name, old_body, new_body, reason, sess, source_msg_id, created_at
+		`SELECT id, op, name, old_body, new_body, reason, sess, source_msg_id, created_at, valid_from
 		 FROM memory_log WHERE tenant_id=? AND space=? AND name=?
 		 ORDER BY id DESC`, t, sp, name)
 	if err != nil {
@@ -440,12 +518,13 @@ func (s *store) History(ctx context.Context, name string) ([]Change, error) {
 	var out []Change
 	for rows.Next() {
 		var c Change
-		var at int64
+		var at, vf int64
 		if err := rows.Scan(&c.ID, &c.Op, &c.Name, &c.OldBody, &c.NewBody,
-			&c.Reason, &c.Sess, &c.SourceMsgID, &at); err != nil {
+			&c.Reason, &c.Sess, &c.SourceMsgID, &at, &vf); err != nil {
 			return nil, err
 		}
 		c.At = time.Unix(at, 0)
+		c.ValidFrom = unixTime(vf)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -734,6 +813,9 @@ func (s *store) Revert(ctx context.Context, name string, logID int64) error {
 	if cur, err := s.Get(ctx, name); err == nil {
 		op.Type, op.Descr = cur.Type, cur.Descr
 		op.Entities, op.Related = cur.Entities, cur.Related
+		// Supersedes 留空：ApplyOps 在 excluded.supersedes='' 时保留行上已有
+		// 值；显式重放 supersedes 会再次失效已失效的旧条而被拒绝。
+		op.ValidFrom = cur.ValidFrom
 	}
 	return s.ApplyOps(ctx, []Op{op}, "revert")
 }
