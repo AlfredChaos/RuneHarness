@@ -82,7 +82,7 @@ go test . ./internal/...
   索引；超 30 天未更新标 `stale`（只标记不评分）；`related` 列渲染为
   「相关：…」（索引行与 `memory read` 末尾，模型顺链再 read 1–2 跳）。read
   总账 (op,name,bytes,turn) 由 #12 的 `logMemoryCall` 记录。阈值：条目 >200
-  或索引 >8KB 才启用 FTS5/BM25 检索，未到阈值无 search op；同条件或回归门
+  或未截断索引 >8KB 才启用 FTS5/BM25 检索，未到阈值无 search op；同条件或回归门
   多跳失败才允许 dream 生成 `type=wiki` 条目（P2 仅记录阈值，未实现）。多跳
   回归门：`go test ./internal/memory -run TestMultiHopRegressionGate -v`；
   真端点：`go run ./scripts/eval/narrative -mode multihop -memory <snapshot>

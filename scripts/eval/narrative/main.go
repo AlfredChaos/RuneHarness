@@ -964,6 +964,12 @@ func copyTempFile(src string) (string, func(), error) {
 	return f.Name(), func() { os.Remove(f.Name()) }, nil
 }
 
+// evalReadOnlyOps is the op set the multihop gate may execute. It mirrors the
+// production read-only memory tool (memory.ReadTool); anything else is
+// refused before reaching the tool so a write op can never mutate the
+// snapshot during a retrieval measurement.
+var evalReadOnlyOps = map[string]bool{"read": true, "list": true, "about": true, "history": true}
+
 // runMultiHopTurn runs one question through a small tool loop against the
 // read-only memory tool (max maxSteps model calls) and returns the final text
 // and the memory names the model read.
@@ -995,12 +1001,16 @@ func runMultiHopTurn(ctx context.Context, ch channel, sys string, tool tools.Too
 					Name string `json:"name"`
 				}
 				_ = json.Unmarshal(tc.Arguments, &a)
-				out, err = tool.Run(ctx, tc.Arguments)
-				if err != nil {
-					out = "error: " + err.Error()
-				}
-				if a.Op == "read" {
-					reads = append(reads, a.Name)
+				if !evalReadOnlyOps[a.Op] {
+					out = fmt.Sprintf("refused: op %q is not available on the read-only memory tool", a.Op)
+				} else {
+					out, err = tool.Run(ctx, tc.Arguments)
+					if err != nil {
+						out = "error: " + err.Error()
+					}
+					if a.Op == "read" {
+						reads = append(reads, a.Name)
+					}
 				}
 			}
 			msgs = append(msgs, agent.Message{Role: agent.RoleTool, ToolCallID: tc.ID, Content: out})
@@ -1040,16 +1050,18 @@ func multiHopGate(c *config) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("multihop memory: entries=%d index_bytes=%d body_bytes=%d stale_marked=%d search_due=%v\n",
-		len(heads), r.IndexBytes, r.BodyBytes, strings.Count(r.Text, " · stale"),
-		memory.SearchDue(len(heads), r.IndexBytes))
+	fmt.Printf("multihop memory: entries=%d index_bytes=%d full_index_bytes=%d body_bytes=%d stale_marked=%d search_due=%v\n",
+		len(heads), r.IndexBytes, r.IndexFullBytes, r.BodyBytes, strings.Count(r.Text, " · stale"),
+		memory.SearchDue(len(heads), r.IndexFullBytes))
 	if r.IndexBytes > memory.SearchUpgradeIndexBytes {
 		return fmt.Errorf("index %d bytes exceeds limit %d", r.IndexBytes, memory.SearchUpgradeIndexBytes)
 	}
-	tool := mem.ChatTool()
+	// Read-only tool face: only read/list/about/history, matching issue #21's
+	// acceptance (never ChatTool/ChatGuide, which offer propose/forget).
+	tool := mem.ReadTool()
 	sys := prompt.BuildBot(prompt.Env{
 		Soul: string(soul), Tools: []tools.Spec{tool.Spec()},
-		MemoryGuide: mem.ChatGuide(), MemoryBody: r.Text,
+		MemoryGuide: mem.ReadOnlyGuide(), MemoryBody: r.Text,
 	})
 	ch, err := loadChannel(c.env, "", prodOpts())
 	if err != nil {
@@ -1101,8 +1113,8 @@ func multiHopGate(c *config) error {
 			return err
 		}
 		b, _ := json.MarshalIndent(map[string]any{
-			"entries": len(heads), "index_bytes": r.IndexBytes, "body_bytes": r.BodyBytes,
-			"records": recs,
+			"entries": len(heads), "index_bytes": r.IndexBytes, "full_index_bytes": r.IndexFullBytes,
+			"body_bytes": r.BodyBytes, "records": recs,
 		}, "", " ")
 		if err := os.WriteFile(filepath.Join(c.out, "multihop-gate.json"), b, 0o600); err != nil {
 			return err

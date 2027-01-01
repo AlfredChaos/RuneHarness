@@ -291,17 +291,20 @@ func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 	return out, false, err
 }
 
-// relatedLine 是 read 结果末尾的相关链接段：「相关：a, b」。
+// relatedLine 是 read 结果末尾的相关链接段：「相关：a, b」。related 逐项
+// 清洗为 slug（cleanRelated），不渲染原始串。
 func relatedLine(related []string) string {
-	if len(related) == 0 {
+	rels := cleanRelated(related)
+	if len(rels) == 0 {
 		return ""
 	}
-	return "\n\n相关：" + strings.Join(related, ", ")
+	return "\n\n相关：" + strings.Join(rels, ", ")
 }
 
 // renderReadPage 渲染一页正文：整条结果（头部+正文+分页提示+相关链接）
 // 不超过 readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。相关链接只在
-// 最后一页追加（模型顺着链接可再 read 1–2 跳）。
+// 最后一页追加，且所有分支（空正文、短正文、offset 越界）都受同一预算约束；
+// 链接段最多占预算一半，极端 related 列表不得挤掉正文。
 func renderReadPage(r Row, offset int) (string, error) {
 	if offset < 0 {
 		return "", fmt.Errorf("offset must be >= 0")
@@ -309,24 +312,46 @@ func renderReadPage(r Row, offset int) (string, error) {
 	body := []rune(r.Body)
 	total := len(body)
 	head := fmt.Sprintf("[%s] %s — %s\n\n", r.Type, r.Name, r.Descr)
-	links := relatedLine(r.Related)
-	if offset >= total {
-		if total == 0 {
-			return strings.TrimRight(head, "\n") + links, nil
-		}
-		return head + fmt.Sprintf("(end of body; total %d chars)", total) + links, nil
-	}
-	budget := readResultRunes - utf8.RuneCountInString(head)
+	headN := utf8.RuneCountInString(head)
+	budget := readResultRunes - headN
 	if budget <= 0 {
 		return "", fmt.Errorf("memory entry header exceeds %d chars", readResultRunes)
 	}
-	// 相关链接最多占预算一半：极端 related 列表不得把正文挤没。
+	// 相关链接统一先按预算一半截断；后续分支只在此基础上再收窄。
+	links := relatedLine(r.Related)
 	if n := utf8.RuneCountInString(links); n > budget/2 {
 		links = clipRunes(links, budget/2)
 	}
+	linksN := utf8.RuneCountInString(links)
+	// fitLinks 返回不超 available 字的链接段（放不下就截断）。
+	fitLinks := func(available int) string {
+		if available <= 0 || linksN == 0 {
+			return ""
+		}
+		if linksN <= available {
+			return links
+		}
+		return clipRunes(links, available)
+	}
+	if offset >= total {
+		if total == 0 {
+			trimmed := strings.TrimRight(head, "\n")
+			return trimmed + fitLinks(readResultRunes-utf8.RuneCountInString(trimmed)), nil
+		}
+		tail := fmt.Sprintf("(end of body; total %d chars)", total)
+		if tailN := utf8.RuneCountInString(tail); tailN > budget {
+			tail = clipRunes(tail, budget)
+		}
+		tailN := utf8.RuneCountInString(tail)
+		return head + tail + fitLinks(budget-tailN), nil
+	}
 	// 末页：剩余正文 + 相关链接一并装下。
-	if total-offset+utf8.RuneCountInString(links) <= budget {
+	if total-offset+linksN <= budget {
 		return head + string(body[offset:total]) + links, nil
+	}
+	// 剩余正文装得下、但加上链接超预算：正文优先，链接按剩余预算截断。
+	if total-offset <= budget {
+		return head + string(body[offset:total]) + fitLinks(budget-(total-offset)), nil
 	}
 	// 非末页：留出 [more: offset=N of M chars] 脚注，末页才带相关链接。
 	end := min(offset+budget, total-1)
