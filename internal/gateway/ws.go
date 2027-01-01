@@ -19,10 +19,15 @@ import (
 type wsConn struct {
 	conn    *websocket.Conn
 	sendMu  sync.Mutex
-	subs    map[string]context.CancelFunc // chat_id -> cancel
+	subs    map[string]*wsSub // chat_id -> 当前订阅泵（指针身份用于识别陈旧泵）
 	subMu   sync.Mutex
 	tenant  string
 	subject string
+}
+
+// wsSub 是一个 chat 订阅泵的注册项；cancel 停泵，指针身份区分新旧泵。
+type wsSub struct {
+	cancel context.CancelFunc
 }
 
 // 客户端上行帧（type 分发）。
@@ -55,7 +60,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 
-	wc := &wsConn{conn: conn, subs: map[string]context.CancelFunc{}, tenant: t.TenantID, subject: t.SubjectID}
+	wc := &wsConn{conn: conn, subs: map[string]*wsSub{}, tenant: t.TenantID, subject: t.SubjectID}
 	defer wc.closeAll()
 
 	wc.send(map[string]any{"type": "ready", "timestamp": time.Now().UnixMilli()})
@@ -153,17 +158,12 @@ func (wc *wsConn) dispatch(ctx context.Context, s *Server, in wsIn) error {
 func (wc *wsConn) attach(ctx context.Context, s *Server, key runner.ChatKey, since int64) {
 	wc.detach(key.ChatID)
 	pumpCtx, cancel := context.WithCancel(ctx)
-	wc.subMu.Lock()
-	wc.subs[key.ChatID] = cancel
-	wc.subMu.Unlock()
 
 	ch, latest, err := s.Mgr.Subscribe(pumpCtx, key, since)
 	if err != nil {
+		cancel()
 		if errors.Is(err, runner.ErrLag) {
-			wc.sendFrame(key.ChatID, map[string]any{
-				"type": "event", "event": runner.EvReset,
-				"data": map[string]any{"reason": "seq_fell_behind"},
-			})
+			wc.sendLagReset(key.ChatID)
 			return
 		}
 		wc.sendFrame(key.ChatID, map[string]any{
@@ -171,16 +171,28 @@ func (wc *wsConn) attach(ctx context.Context, s *Server, key runner.ChatKey, sin
 		})
 		return
 	}
+	sub := &wsSub{cancel: cancel}
+	wc.subMu.Lock()
+	wc.subs[key.ChatID] = sub
+	wc.subMu.Unlock()
+
 	wc.sendFrame(key.ChatID, map[string]any{
 		"type": "attached", "chat_id": key.ChatID, "latest_seq": latest,
 	})
 	go func() {
+		defer cancel()
 		for {
 			select {
 			case <-pumpCtx.Done():
 				return
 			case ev, ok := <-ch:
 				if !ok {
+					// 正常 detach / 被新 attach 顶替（pumpCtx 已取消）直接退出；
+					// 否则是订阅被环溢出终止（live ErrLag）：发 reset 让客户端
+					// 全量重拉后重新 attach，而不是静默停泵。
+					if pumpCtx.Err() == nil {
+						wc.resetIfCurrent(key.ChatID, sub)
+					}
 					return
 				}
 				wc.sendEvent(ev)
@@ -189,11 +201,34 @@ func (wc *wsConn) attach(ctx context.Context, s *Server, key runner.ChatKey, sin
 	}()
 }
 
+// resetIfCurrent 在 live 订阅被环溢出终止时向客户端发 reset 帧；若该 chat
+// 已被新的 attach 顶替（或已 detach），旧泵静默退出，不发陈旧 reset。
+// 持 subMu 完成判定与发送：新 attach 的 detach 必须等这次发送结束，保证
+// 线序上 reset 不会被旧泵排在新泵 attached 之后。
+func (wc *wsConn) resetIfCurrent(chatID string, sub *wsSub) {
+	wc.subMu.Lock()
+	defer wc.subMu.Unlock()
+	if wc.subs[chatID] != sub {
+		return
+	}
+	delete(wc.subs, chatID)
+	sub.cancel()
+	wc.sendLagReset(chatID)
+}
+
+// sendLagReset 下发既有协议帧：since 跌出保留窗口，客户端应全量刷新视图。
+func (wc *wsConn) sendLagReset(chatID string) {
+	wc.sendFrame(chatID, map[string]any{
+		"type": "event", "event": runner.EvReset,
+		"data": map[string]any{"reason": "seq_fell_behind"},
+	})
+}
+
 func (wc *wsConn) detach(chatID string) {
 	wc.subMu.Lock()
 	defer wc.subMu.Unlock()
-	if c, ok := wc.subs[chatID]; ok {
-		c()
+	if sub, ok := wc.subs[chatID]; ok {
+		sub.cancel()
 		delete(wc.subs, chatID)
 	}
 }
@@ -201,8 +236,8 @@ func (wc *wsConn) detach(chatID string) {
 func (wc *wsConn) closeAll() {
 	wc.subMu.Lock()
 	defer wc.subMu.Unlock()
-	for _, c := range wc.subs {
-		c()
+	for _, sub := range wc.subs {
+		sub.cancel()
 	}
 	wc.subs = nil
 }
