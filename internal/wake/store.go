@@ -623,20 +623,17 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 // 序列本身有歧义。ctx 里的发起行会先回查本会话，确认它仍是一条 msg/
 // inject user 行后直接返回；行已被回滚删除则落到下面的兼容推断。
 //
-// 算法（从最新 user 行往回判断）：
-//  1. 最新 user 行是 'msg' → 它就是本轮发起行（真实用户轮）。
-//  2. 最新 user 行是 'inject'：看它前面最近一条非 control 行 P。
-//     - P 是 turn_end / 最终 assistant（无 tool_calls）→ 注入行是新轮发起行；
-//     - P 是带 tool_calls 的 assistant 行（或工具结果行且本轮确有工具调用
-//     步）→ PreChat 注入，本轮发起行是本轮边界之后最早出现的 user 行；
-//     - P 是另一个 user 行（msg/inject）→ 连续 user 行。若这一串 user 行的
-//     最早一行是"干净起轮"（会话首行或紧跟 turn_end），后续 inject 是
-//     PreChat 注入，发起行取最早那行；否则最早那行是崩溃残留，最新的
-//     inject 才是新轮发起行（显式修正缺失 turn_end 的崩溃残留）。
+// 遗留调度路径（没有 ctx 发起行的直接调用）按以下固定启发式推断：
+//  1. 最新 user 行是 msg → 它就是发起行（真实用户轮）。
+//  2. 最新 user 行是 inject，看它前一条轮次结构行 P：
+//     - P 是 turn_end / 最终 assistant（无 tool_calls）/ 不存在 → inject
 //     是新轮发起行（崩溃后新轮或定时注入轮）；
+//     - P 是 tool 行 → inject 是新轮发起行（工具步后的 PreChat 注入只能
 //     经 ctx 路径判定；遗留路径从保守侧拒绝，避免崩溃残留让 cron/
 //     主动轮误调 wake_note）；
+//     - P 是带 tool_calls 的 assistant 行 → 同轮 PreChat 注入，发起行取
 //     最近边界之后最早的 user 行（既有行为）；
+//     - P 是另一个 user 行 → 连续 user 行。走到这串最早的一行 Q：
 //     · Q 之前紧跟 turn_end → 最新 inject 视为新轮发起行（崩溃残留的
 //     msg 后紧接 cron/主动注入）；
 //     · 否则（会话开头或上一轮最终 assistant 之后）→ Q 是本轮发起行，
