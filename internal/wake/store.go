@@ -1,0 +1,495 @@
+// Package wake 实现主动唤醒（proactive wakeup）P1 MVP：结构化 wake intent、
+// 代码层硬过滤、便宜 gate 与静默完整轮。设计见
+// docs/proactive-wakeup-analysis.md §3.2 方案 B / §4 / §8.2。
+//
+// 存储落在 sessions.db 的同库新表（wake_intents / chat_settings / wake_log）：
+// 不改变 cron_tasks.json 的用户契约，写路径由 SQLite 单写者 + busy_timeout
+// 串行化，跨进程安全。
+package wake
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // 纯 Go 驱动，database/sql 名为 "sqlite"
+)
+
+// State 是 wake intent 的生命周期状态。
+type State string
+
+const (
+	StatePending State = "pending" // 等待到期（评估器只看这个状态）
+	StateQueued  State = "queued"  // 已被某个进程原子认领、事件在队列里
+	StateDone    State = "done"    // 完整轮已跑完（sent 或 silent）
+	StateSkipped State = "skipped" // gate 判 SKIP（或 gate 异常按 SKIP）
+	StateDropped State = "dropped" // 硬过滤终止（过期/静音/投递前复查失败等）
+)
+
+// ErrNotFound 表示目标 wake intent 不存在。
+var ErrNotFound = errors.New("wake: intent not found")
+
+// Intent 是一条 wake intent：模型在用户轮通过 wake_note 写下的"晚点想找她
+// 说话"的念头。到点只成为候选，是否真开口仍由硬过滤 + gate 决定。
+type Intent struct {
+	ID          string
+	TenantID    string
+	ChatID      string
+	SubjectID   string
+	SessionID   string
+	Reason      string
+	Evidence    string
+	SourceMsgID int64
+	CreatedAt   time.Time
+	NotBefore   time.Time
+	ExpiresAt   time.Time
+	State       State
+	Attempts    int
+}
+
+// Settings 是 per-chat 的主动唤醒设置；零值字段表示沿用 Limits 的默认值。
+type Settings struct {
+	Muted      bool
+	QuietStart string // "HH:MM"（本地时区）
+	QuietEnd   string
+	MaxPerDay  int    // 0 = 用 Limits.MaxPerDay
+	MinGapSec  int    // 0 = 用 Limits.MinGap
+	Backoff    int    // 连续未回复的主动消息数（由发送路径维护）
+	TZ         string // IANA 时区；空 = Limits.TZ
+}
+
+// LogEntry 是一条 wake_log 审计记录。字段只放决策/计数/短文本（gate 的
+// why/angle 已被调用方截断），绝不存消息正文。
+type LogEntry struct {
+	At               time.Time
+	TenantID         string
+	ChatID           string
+	IntentID         string
+	Source           string // wake | cron
+	Stage            string // candidate | evaluate | delivery | gate | full_turn | cron
+	HardFilterReason string
+	GateResult       string // go | skip | error
+	GateReason       string
+	GateAngle        string
+	GateLatencyMS    int
+	GateTokens       int
+	TurnTokens       int
+	Outcome          string // queued | deferred | dropped | skipped | sent | silent
+	Backoff          int
+}
+
+// Stage 取值。
+const (
+	StageCandidate = "candidate"
+	StageFilter    = "filter"
+	StageGate      = "gate"
+	StageTurn      = "full_turn"
+	StageCron      = "cron"
+)
+
+// Outcome 取值。
+const (
+	OutcomeQueued   = "queued"
+	OutcomeDeferred = "deferred"
+	OutcomeDropped  = "dropped"
+	OutcomeSkipped  = "skipped"
+	OutcomeSent     = "sent"
+	OutcomeSilent   = "silent"
+)
+
+// Store 是 wake 数据的持久化入口（sessions.db 同库新表）。
+type Store struct {
+	db *sql.DB
+}
+
+const wakeSchema = `
+CREATE TABLE IF NOT EXISTS wake_intents (
+	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	subject_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL,
+	evidence TEXT NOT NULL DEFAULT '',
+	source_msg_id INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	not_before INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	state TEXT NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wake_intents_due ON wake_intents(state, not_before);
+CREATE TABLE IF NOT EXISTS chat_settings (
+	tenant_id TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	muted INTEGER NOT NULL DEFAULT 0,
+	quiet_start TEXT NOT NULL DEFAULT '',
+	quiet_end TEXT NOT NULL DEFAULT '',
+	max_per_day INTEGER NOT NULL DEFAULT 0,
+	min_gap_sec INTEGER NOT NULL DEFAULT 0,
+	backoff INTEGER NOT NULL DEFAULT 0,
+	tz TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (tenant_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS wake_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	at INTEGER NOT NULL,
+	tenant_id TEXT NOT NULL DEFAULT '',
+	chat_id TEXT NOT NULL DEFAULT '',
+	intent_id TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'wake',
+	stage TEXT NOT NULL,
+	hard_filter_reason TEXT NOT NULL DEFAULT '',
+	gate_result TEXT NOT NULL DEFAULT '',
+	gate_reason TEXT NOT NULL DEFAULT '',
+	gate_angle TEXT NOT NULL DEFAULT '',
+	gate_latency_ms INTEGER NOT NULL DEFAULT 0,
+	gate_tokens INTEGER NOT NULL DEFAULT 0,
+	turn_tokens INTEGER NOT NULL DEFAULT 0,
+	outcome TEXT NOT NULL DEFAULT '',
+	backoff INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_wake_log_chat ON wake_log(tenant_id, chat_id, at);
+`
+
+// Open 打开（必要时建表）wake 表；path 是 sessions.db 的路径（与 sqlite.Open
+// 指向同一文件）。写路径单连接 + busy_timeout 串行化，WAL 读不阻塞写。
+func Open(path string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", path)
+	if path != ":memory:" {
+		dsn += "&_pragma=journal_mode(WAL)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	stmts := splitSchema(wakeSchema)
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("wake schema: %w", err)
+		}
+	}
+	return &Store{db: db}, nil
+}
+
+// splitSchema 把多语句 schema 拆成单条 Exec（modernc 驱动不执行多语句）。
+func splitSchema(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ";") {
+		q := strings.TrimSpace(part)
+		if q == "" {
+			continue
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+// Close 关闭底层连接。
+func (s *Store) Close() error { return s.db.Close() }
+
+// CreateIntent 写入一条 pending 意图并分配 id。
+func (s *Store) CreateIntent(ctx context.Context, in Intent) (Intent, error) {
+	id, err := newIntentID()
+	if err != nil {
+		return Intent{}, err
+	}
+	now := time.Now()
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = now
+	}
+	in.ID = id
+	in.State = StatePending
+	in.Attempts = 0
+	_, err = s.db.ExecContext(ctx, `INSERT INTO wake_intents
+		(id, tenant_id, chat_id, subject_id, session_id, reason, evidence,
+		 source_msg_id, created_at, not_before, expires_at, state, attempts, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in.ID, in.TenantID, in.ChatID, in.SubjectID, in.SessionID, in.Reason, in.Evidence,
+		in.SourceMsgID, in.CreatedAt.UnixMilli(), in.NotBefore.UnixMilli(),
+		in.ExpiresAt.UnixMilli(), string(in.State), in.Attempts, now.UnixMilli())
+	if err != nil {
+		return Intent{}, err
+	}
+	return in, nil
+}
+
+// GetIntent 按 id 读意图。
+func (s *Store) GetIntent(ctx context.Context, id string) (Intent, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id, tenant_id, chat_id, subject_id, session_id,
+		reason, evidence, source_msg_id, created_at, not_before, expires_at, state, attempts
+		FROM wake_intents WHERE id = ?`, id)
+	it, err := scanIntent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Intent{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return it, err
+}
+
+// DueIntents 返回已到 not_before 且仍 pending 的意图（按 not_before 升序）。
+func (s *Store) DueIntents(ctx context.Context, now time.Time) ([]Intent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, chat_id, subject_id, session_id,
+		reason, evidence, source_msg_id, created_at, not_before, expires_at, state, attempts
+		FROM wake_intents WHERE state = 'pending' AND not_before <= ?
+		ORDER BY not_before, id`, now.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Intent
+	for rows.Next() {
+		it, err := scanIntent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanIntent(r rowScanner) (Intent, error) {
+	var it Intent
+	var reason, evidence, state string
+	var created, notBefore, expires int64
+	if err := r.Scan(&it.ID, &it.TenantID, &it.ChatID, &it.SubjectID, &it.SessionID,
+		&reason, &evidence, &it.SourceMsgID, &created, &notBefore, &expires,
+		&state, &it.Attempts); err != nil {
+		return Intent{}, err
+	}
+	it.Reason, it.Evidence, it.State = reason, evidence, State(state)
+	it.CreatedAt = time.UnixMilli(created)
+	it.NotBefore = time.UnixMilli(notBefore)
+	it.ExpiresAt = time.UnixMilli(expires)
+	return it, nil
+}
+
+// ClaimIntent 原子认领一条 pending 意图（pending → queued，attempts+1）。
+// WHERE state='pending' 保证多进程/并发评估同一意图时只有一个赢家。
+func (s *Store) ClaimIntent(ctx context.Context, id string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE wake_intents
+		SET state = 'queued', attempts = attempts + 1, updated_at = ?
+		WHERE id = ? AND state = 'pending'`, now.UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// SetIntentState 覆盖写意图状态（投递侧收尾用）。
+func (s *Store) SetIntentState(ctx context.Context, id string, st State, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = ?, updated_at = ? WHERE id = ?`,
+		string(st), now.UnixMilli(), id)
+	return err
+}
+
+// SweepQueuedExpired 把"认领后进程崩溃/事件丢失、且已过期"的 queued 意图
+// 直接标 dropped——过期即弃，不补发。pending 的过期意图由评估器逐条记录。
+func (s *Store) SweepQueuedExpired(ctx context.Context, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
+		WHERE state = 'queued' AND expires_at <= ?`, now.UnixMilli(), now.UnixMilli())
+	return err
+}
+
+// Settings 读 per-chat 设置；无记录返回零值（调用方用 Limits 默认值）。
+func (s *Store) Settings(ctx context.Context, tenant, chatID string) (Settings, error) {
+	var st Settings
+	var muted int
+	err := s.db.QueryRowContext(ctx, `SELECT muted, quiet_start, quiet_end, max_per_day,
+		min_gap_sec, backoff, tz FROM chat_settings WHERE tenant_id = ? AND chat_id = ?`,
+		tenant, chatID).Scan(&muted, &st.QuietStart, &st.QuietEnd, &st.MaxPerDay,
+		&st.MinGapSec, &st.Backoff, &st.TZ)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Settings{}, nil
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+	st.Muted = muted != 0
+	return st, nil
+}
+
+// PutSettings 覆盖写 per-chat 设置（锁内单条 upsert）。
+func (s *Store) PutSettings(ctx context.Context, tenant, chatID string, st Settings) error {
+	muted := 0
+	if st.Muted {
+		muted = 1
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO chat_settings
+		(tenant_id, chat_id, muted, quiet_start, quiet_end, max_per_day, min_gap_sec, backoff, tz, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(tenant_id, chat_id) DO UPDATE SET
+			muted = excluded.muted, quiet_start = excluded.quiet_start,
+			quiet_end = excluded.quiet_end, max_per_day = excluded.max_per_day,
+			min_gap_sec = excluded.min_gap_sec, backoff = excluded.backoff,
+			tz = excluded.tz, updated_at = excluded.updated_at`,
+		tenant, chatID, muted, st.QuietStart, st.QuietEnd, st.MaxPerDay,
+		st.MinGapSec, st.Backoff, st.TZ, time.Now().UnixMilli())
+	return err
+}
+
+// AdjustBackoff 原子增减未回复退避计数（下限 0），返回新值。
+func (s *Store) AdjustBackoff(ctx context.Context, tenant, chatID string, delta int) (int, error) {
+	now := time.Now().UnixMilli()
+	init := max(delta, 0)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO chat_settings (tenant_id, chat_id, backoff, updated_at)
+		VALUES (?,?,?,?)
+		ON CONFLICT(tenant_id, chat_id) DO UPDATE SET
+			backoff = MAX(0, backoff + ?), updated_at = excluded.updated_at`,
+		tenant, chatID, init, now, delta); err != nil {
+		return 0, err
+	}
+	var b int
+	err := s.db.QueryRowContext(ctx, `SELECT backoff FROM chat_settings
+		WHERE tenant_id = ? AND chat_id = ?`, tenant, chatID).Scan(&b)
+	return b, err
+}
+
+// ResetBackoff 把退避计数归零（用户回复后由调用方触发）。
+func (s *Store) ResetBackoff(ctx context.Context, tenant, chatID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE chat_settings SET backoff = 0, updated_at = ?
+		WHERE tenant_id = ? AND chat_id = ?`, time.Now().UnixMilli(), tenant, chatID)
+	return err
+}
+
+// Log 写一条 wake_log 审计记录。
+func (s *Store) Log(ctx context.Context, e LogEntry) error {
+	at := e.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if e.Source == "" {
+		e.Source = "wake"
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO wake_log
+		(at, tenant_id, chat_id, intent_id, source, stage, hard_filter_reason,
+		 gate_result, gate_reason, gate_angle, gate_latency_ms, gate_tokens,
+		 turn_tokens, outcome, backoff)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		at.UnixMilli(), e.TenantID, e.ChatID, e.IntentID, e.Source, e.Stage,
+		e.HardFilterReason, e.GateResult, e.GateReason, e.GateAngle,
+		e.GateLatencyMS, e.GateTokens, e.TurnTokens, e.Outcome, e.Backoff)
+	return err
+}
+
+// Logs 按写入顺序返回某 chat 的审计记录；limit>0 时只取最近 limit 条。
+func (s *Store) Logs(ctx context.Context, tenant, chatID string, limit int) ([]LogEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT at, tenant_id, chat_id, intent_id, source, stage,
+		hard_filter_reason, gate_result, gate_reason, gate_angle, gate_latency_ms,
+		gate_tokens, turn_tokens, outcome, backoff
+		FROM wake_log WHERE tenant_id = ? AND chat_id = ? ORDER BY id`, tenant, chatID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LogEntry
+	for rows.Next() {
+		var e LogEntry
+		var at int64
+		if err := rows.Scan(&at, &e.TenantID, &e.ChatID, &e.IntentID, &e.Source, &e.Stage,
+			&e.HardFilterReason, &e.GateResult, &e.GateReason, &e.GateAngle,
+			&e.GateLatencyMS, &e.GateTokens, &e.TurnTokens, &e.Outcome, &e.Backoff); err != nil {
+			return nil, err
+		}
+		e.At = time.UnixMilli(at)
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// SentSince 返回 since 之后已发送的主动消息条数（sent 口径，含模型自建
+// cron 的 sent 记录）与最近一次主动消息的时刻（不限窗口，用于最小间隔）。
+func (s *Store) SentSince(ctx context.Context, tenant, chatID string, since time.Time) (int, time.Time, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM wake_log
+		WHERE tenant_id = ? AND chat_id = ? AND outcome = 'sent' AND at >= ?`,
+		tenant, chatID, since.UnixMilli()).Scan(&n); err != nil {
+		return 0, time.Time{}, err
+	}
+	var last int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM wake_log
+		WHERE tenant_id = ? AND chat_id = ? AND outcome = 'sent'`,
+		tenant, chatID).Scan(&last); err != nil {
+		return 0, time.Time{}, err
+	}
+	var t time.Time
+	if last > 0 {
+		t = time.UnixMilli(last)
+	}
+	return n, t, nil
+}
+
+// GateCallsSince 返回 since 之后 gate 实际被调用过的次数（每日 4 次上限）。
+func (s *Store) GateCallsSince(ctx context.Context, tenant, chatID string, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM wake_log
+		WHERE tenant_id = ? AND chat_id = ? AND stage = 'gate' AND at >= ?`,
+		tenant, chatID, since.UnixMilli()).Scan(&n)
+	return n, err
+}
+
+// LastRealUserMessage 返回该会话最近一条真实用户消息（role=user 且
+// kind='msg'）的时刻；没有则返回零值。注入行（inject）与主动轮自身
+// 都不算——活跃对话保护的判定只看真实用户消息。
+func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time.Time, error) {
+	if sessionID == "" {
+		return time.Time{}, nil
+	}
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(created_at), 0) FROM messages
+		WHERE session_id = ? AND role = 'user' AND kind = 'msg'`, sessionID).Scan(&at)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if at == 0 {
+		return time.Time{}, nil
+	}
+	return time.UnixMilli(at), nil
+}
+
+// SourceMessage 返回会话最新一条 user 行的 (id, kind)：wake_note 用它校验
+// 当前是真实用户轮（kind='msg'），并把来源消息 id 从服务端取走。
+func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, string, error) {
+	if sessionID == "" {
+		return 0, "", errors.New("wake: no session in context")
+	}
+	var id int64
+	var kind string
+	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
+		WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1`, sessionID).Scan(&id, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", errors.New("wake: no user message in session")
+	}
+	return id, kind, err
+}
+
+// newIntentID 生成 8 位十六进制意图 id（与 cron 任务 id 同形态）。
+func newIntentID() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("wake id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}

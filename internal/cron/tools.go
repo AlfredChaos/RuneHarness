@@ -38,6 +38,8 @@ func (CreateTool) Spec() tools.Spec {
 			"durable=true persists across restarts (default false = this session only). " +
 			"The ack suffix (session-only vs persisted) is the authoritative " +
 			"schedule state. " +
+			"User-requested reminders belong here (they do not count toward proactive quota); " +
+			"set origin=self only when you decided to schedule this yourself (it counts toward quota). " +
 			"Fired tasks run a full agent turn with normal permission checks, " +
 			"and only fire while the assistant is idle.",
 		Parameters: map[string]any{
@@ -63,6 +65,11 @@ func (CreateTool) Spec() tools.Spec {
 					"type":        "boolean",
 					"description": "true = persist to disk and survive restarts; false (default) = session-only",
 				},
+				"origin": map[string]any{
+					"type":        "string",
+					"enum":        []string{OriginUser, OriginSelf},
+					"description": "user_reminder (default) = the user asked for this reminder; self = you scheduled it on your own initiative",
+				},
 			},
 			"required": []string{"cron", "prompt"},
 		},
@@ -76,6 +83,7 @@ func (c CreateTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 		Timezone  string `json:"timezone"`
 		Recurring *bool  `json:"recurring"`
 		Durable   *bool  `json:"durable"`
+		Origin    string `json:"origin"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
@@ -103,12 +111,22 @@ func (c CreateTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	if args.Durable != nil {
 		durable = *args.Durable
 	}
+	origin := ""
+	switch args.Origin {
+	case "", OriginUser:
+		// 空 = 默认用户提醒；不写 origin 字段，旧文件与旧行为逐位一致
+	case OriginSelf:
+		origin = OriginSelf
+	default:
+		return "", fmt.Errorf("invalid origin %q (want %s or %s)", args.Origin, OriginUser, OriginSelf)
+	}
 	t, err := c.S.Add(ctx, Task{
 		Cron:      sched.Expr(),
 		TZ:        args.Timezone,
 		Prompt:    args.Prompt,
 		Recurring: recurring,
 		Durable:   durable,
+		Origin:    origin,
 	})
 	if err != nil {
 		return "", err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"runeharness/internal/tools"
@@ -281,32 +282,41 @@ func (e *InterruptedError) Error() string { return "interrupted" }
 // 其中中断时未执行的 tool_calls 已补占位结果，两者都可用于续跑。
 func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 	turn := newTurnBudget()
+	proactive := IsProactiveTurn(ctx)
 	for step := 0; step < a.maxSteps; step++ {
 		// 每次调用 LLM 前过 PreChat hook：返回非空则注入为 user 消息
-		//（如 todo nag reminder）。
-		if inject := a.Hooks.TriggerPreChat(ctx, history); inject != "" {
-			msg := Message{Role: RoleUser, Kind: KindInject, Content: inject}
-			if err := a.push(ctx, &history, msg); err != nil {
-				return history, err
-			}
-			a.inject(msg)
-		}
-		// 压缩挂点：Chat 前按阈值卸载 / 摘要（plan §4.3–4.5）。
-		if a.Compactor != nil {
-			next, err := a.Compactor.Maintain(ctx, history)
-			if err != nil {
-				if ctx.Err() != nil {
-					return history, &InterruptedError{}
+		//（如 todo nag reminder）。主动轮跳过 PreChat 注入（todo nag / 压缩
+		// 提醒 / bg 通知都不该混进主动搭话）——主动轮不是上下文维护轮。
+		if !proactive {
+			if inject := a.Hooks.TriggerPreChat(ctx, history); inject != "" {
+				msg := Message{Role: RoleUser, Kind: KindInject, Content: inject}
+				if err := a.push(ctx, &history, msg); err != nil {
+					return history, err
 				}
-				return history, err
+				a.inject(msg)
 			}
-			history = next
+			// 压缩挂点：Chat 前按阈值卸载 / 摘要（plan §4.3–4.5）。
+			if a.Compactor != nil {
+				next, err := a.Compactor.Maintain(ctx, history)
+				if err != nil {
+					if ctx.Err() != nil {
+						return history, &InterruptedError{}
+					}
+					return history, err
+				}
+				history = next
+			}
 		}
 		specs := turn.specs(a.registry)
+		if proactive {
+			specs = proactiveSpecs(specs)
+		}
 		resp, err := a.chat(ctx, history, specs)
 		// 上下文超限：做一次 reactive 压缩后重试一次；仍失败就上抛——
-		// 压过一遍还超限，再压也不会更小（plan §4.6）。
-		if err != nil && errors.Is(err, ErrContextLength) && a.Compactor != nil && ctx.Err() == nil {
+		// 压过一遍还超限，再压也不会更小（plan §4.6）。主动轮不触发压缩
+		//（宁可沉默，留给用户轮/idle 通道处理）。
+		if err != nil && errors.Is(err, ErrContextLength) && a.Compactor != nil &&
+			ctx.Err() == nil && !proactive {
 			// 报文里若带真实窗口上限，钳小有效窗口——配置或模型表
 			// 高估时自愈（钳过的窗口持久化在 session_state）。
 			var cle *ContextLengthError
@@ -353,6 +363,18 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			return nil, err
 		}
 		msg := resp.Message
+		// 主动轮静默口径：空输出或异常终止不落库、不进历史——主动唤醒失败
+		// 必须静默，不能像 cron 那样写"定时任务失败"说明。
+		if IsProactiveTurn(ctx) {
+			if resp.FinishReason != FinishReasonStop && resp.FinishReason != "" &&
+				resp.FinishReason != FinishReasonToolCalls {
+				return history, fmt.Errorf("model stopped abnormally: finish_reason=%q", resp.FinishReason)
+			}
+			if (resp.FinishReason == FinishReasonStop || resp.FinishReason == "") &&
+				len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" {
+				return history, nil
+			}
+		}
 		// 本批执行用原始参数（截断后的索引参数不可执行）；落库与后续发送形态
 		// 用源头截断后的参数。
 		execCalls := msg.ToolCalls
@@ -449,14 +471,23 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 			var result string
 			var isErr, blocked bool
 			var dur time.Duration
+			// 主动轮工具白名单先于权限 hook 硬拒绝：即使模型绕过 schema 点名
+			// 写工具，也不会执行（不写记忆、不建 cron、不跑命令）。
+			blockReason := ""
+			if IsProactiveTurn(toolCtx) && !proactiveToolAllowed(tc.Name, tc.Arguments) {
+				blockReason = "error: tool not allowed in proactive turn: " + tc.Name
+			}
 			// PreToolUse hook 返回非空原因即阻止本次调用，原因直接回填给模型；
 			// 被阻止的调用不触发 PostToolUse。
-			if reason := a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
-				Call:  tc,
-				Index: i,
-				Batch: execCalls,
-			}); reason != "" {
-				result, isErr, blocked = reason, true, true
+			if blockReason == "" {
+				blockReason = a.Hooks.TriggerPreToolUse(toolCtx, ToolUseInput{
+					Call:  tc,
+					Index: i,
+					Batch: execCalls,
+				})
+			}
+			if blockReason != "" {
+				result, isErr, blocked = blockReason, true, true
 			} else {
 				start := time.Now()
 				res := a.registry.Call(toolCtx, tc.Name, tc.Arguments)

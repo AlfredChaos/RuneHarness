@@ -54,6 +54,9 @@ type Config struct {
 	// Cron 是定时调度总开关（RUNE_CRON，默认开）。关闭后不建任务存储、
 	// 不注册 cron_* 工具、不跑调度 goroutine。
 	Cron bool
+	// Proactive 是主动唤醒总开关（RUNE_PROACTIVE，默认关）。关闭时行为与
+	// 没有主动唤醒能力完全一致：不建表、不注册 wake_note、不挂调度钩子。
+	Proactive bool
 	// 以下四项是发给兼容端点的采样参数；零值=不下发（端点默认接管）。
 	ReasoningEffort     string  // RUNE_REASONING_EFFORT：low/medium/high/max 等
 	ThinkingType        string  // RUNE_THINKING：MiniMax thinking.type（"adaptive"/"disabled"），空串不下发
@@ -193,6 +196,7 @@ func Load() (Config, error) {
 		MemoryDream:   os.Getenv("RUNE_MEMORY_DREAM") == "" || envTrue("RUNE_MEMORY_DREAM"),
 		MemoryModel:   os.Getenv("RUNE_MEMORY_MODEL"),
 		Cron:          os.Getenv("RUNE_CRON") == "" || envTrue("RUNE_CRON"),
+		Proactive:     envTrue("RUNE_PROACTIVE"),
 	}
 	var err error
 	if cfg.ContextTokens, err = contextWindow(os.Getenv("RUNE_CONTEXT_TOKENS"), cfg.Model); err != nil {

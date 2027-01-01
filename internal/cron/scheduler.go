@@ -23,6 +23,10 @@ import (
 type Event struct {
 	Task   Task
 	Missed bool
+	// WakeID 非空表示这是一次主动唤醒候选事件（不是定时任务）：由 wake
+	// 评估器经 Enqueue 入队，交付侧按 WakeHandler 路由，与定时任务共用
+	// pending/Requeue 与 OnFire 唤醒。
+	WakeID string
 }
 
 // Config 是调度器装配项。
@@ -37,6 +41,10 @@ type Config struct {
 	// OnFire 在任务触发时回调（把任务送进交付队列后调用）；
 	// TUI 侧经 Program.Send 唤醒空闲交付。回调在锁外执行，可为 nil。
 	OnFire func(Event)
+	// OnTick 在每个 tick 且本进程是属主时调用（参数为本次 tick 的时刻）。
+	// 主动唤醒评估挂在这里：复用 tick、属主锁与 pending 队列，不新建
+	// 调度器；非属主进程不会被调用，天然防多进程双火。可为 nil。
+	OnTick func(now time.Time)
 }
 
 // probeEvery 是非属主进程重试抢锁的间隔：属主崩溃后接管要快，但正常
@@ -107,8 +115,17 @@ func (s *Scheduler) Run(ctx context.Context) {
 			} else {
 				s.store.ReloadIfChanged()
 			}
-			s.check(now)
+			s.tick(now)
 		}
+	}
+}
+
+// tick 是单个调度周期的处理体：任务检查 + 属主专属的 OnTick 钩子。
+// 单列出来便于测试直接驱动（不依赖真实 ticker 时序）。
+func (s *Scheduler) tick(now time.Time) {
+	s.check(now)
+	if s.owner && s.cfg.OnTick != nil {
+		s.cfg.OnTick(now)
 	}
 }
 
@@ -277,6 +294,10 @@ func (s *Scheduler) check(now time.Time) {
 		}
 	}
 }
+
+// Enqueue 把一个外部事件（主动唤醒候选）送进同一个 pending 队列：
+// 复用 OnFire 唤醒、Drain/Requeue 的交付语义。
+func (s *Scheduler) Enqueue(ev Event) { s.enqueue(ev) }
 
 // enqueue 入队一个触发事件并回调 OnFire（锁外执行，回调可阻塞——
 // TUI 的 Program.Send 在程序未就绪时会等，不能占着 mu）。

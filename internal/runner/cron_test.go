@@ -412,6 +412,78 @@ func TestCronRunnerRunDrainsOnKick(t *testing.T) {
 	}
 }
 
+// 主动唤醒候选（WakeID 非空）必须路由到 WakeHandler，不跑 cron 轮、不落消息。
+func TestCronRunnerRoutesWakeEvent(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "should not run"}
+	_, _, _, cr := newCronFixture(t, h)
+	var got []string
+	cr.cfg.WakeHandler = func(ctx context.Context, ev cron.Event) error {
+		got = append(got, ev.WakeID)
+		return nil
+	}
+	if err := cr.Handle(context.Background(), cron.Event{WakeID: "intent1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "intent1" {
+		t.Fatalf("wake handler calls = %v", got)
+	}
+	if h.runCount() != 0 {
+		t.Fatalf("wake event must not trigger a cron turn, runs=%d", h.runCount())
+	}
+}
+
+// 未配置 WakeHandler 时静默丢弃 wake 事件：不报错、不落消息。
+func TestCronRunnerWakeEventWithoutHandler(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store}
+	_, _, _, cr := newCronFixture(t, h)
+	if err := cr.Handle(context.Background(), cron.Event{WakeID: "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.history("local", "bear", "main")) != 0 {
+		t.Fatalf("unhandled wake event must leave chat untouched: %+v", store.history("local", "bear", "main"))
+	}
+}
+
+// OnDelivered 只在成功产出 assistant 回复后回调（模型自建 cron 计入配额
+// 的记账点）；空输出/失败的轮次不回调。
+func TestCronRunnerOnDelivered(t *testing.T) {
+	store := newChatStore()
+	h := &cronHarness{store: store, reply: "到点回你"}
+	mgr, _, _, cr := newCronFixture(t, h)
+	var gotChat, gotTask, gotOrigin string
+	cr.cfg.OnDelivered = func(key ChatKey, ev cron.Event) {
+		gotChat, gotTask, gotOrigin = key.ChatID, ev.Task.ID, ev.Task.Origin
+	}
+	ev := cron.Event{Task: cron.Task{
+		ID: "self1", Prompt: "我自己排的", Tenant: "local", ChatID: "main", Origin: cron.OriginSelf,
+	}}
+	if err := cr.Handle(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, mgr, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+	if gotTask != "self1" || gotChat != "main" || gotOrigin != cron.OriginSelf {
+		t.Fatalf("OnDelivered = (%q,%q,%q)", gotChat, gotTask, gotOrigin)
+	}
+
+	// 空输出：写空输出说明但不回调
+	store2 := newChatStore()
+	h2 := &cronHarness{store: store2, empty: true}
+	mgr2, _, _, cr2 := newCronFixture(t, h2)
+	called := false
+	cr2.cfg.OnDelivered = func(ChatKey, cron.Event) { called = true }
+	if err := cr2.Handle(context.Background(), cron.Event{Task: cron.Task{
+		ID: "self2", Prompt: "空", Tenant: "local", ChatID: "main", Origin: cron.OriginSelf,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, mgr2, ChatKey{TenantID: "local", Channel: "bear", ChatID: "main"})
+	if called {
+		t.Fatal("empty output must not trigger OnDelivered")
+	}
+}
+
 // Handle 失败时事件必须回到队列，随后 Kick 才能再投递。
 func TestCronRunnerRunRequeuesFailedHandle(t *testing.T) {
 	store := newChatStore()

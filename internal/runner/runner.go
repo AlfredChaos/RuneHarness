@@ -221,6 +221,9 @@ type TurnInput struct {
 	Display     string       // 落库与回显的展示文本；空则同 Prompt
 	Attachments []agent.Part // 附件分片；nil = 无附件（与旧行为一致）
 	Hidden      bool         // true 时按 KindInject 落库：模型看得到，APP 历史接口不下发
+	// Proactive 标记主动唤醒轮：只读工具白名单、空/失败输出不落库（不产生
+	// 用户可见消息）、不触发命名等轮次后置钩子。与 Hidden 组合使用。
+	Proactive bool
 }
 
 // TurnOutcome 是轮次终局，由 turn_end 事件的 data 携带。

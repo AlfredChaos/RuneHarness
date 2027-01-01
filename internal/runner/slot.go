@@ -166,6 +166,10 @@ func (s *slot) runTurn(in TurnInput) {
 	seq := s.turnSeq
 	turnID := fmt.Sprintf("t_%d_%d", seq, time.Now().UnixNano()%100000)
 	turnCtx, cancel := context.WithCancel(scope.WithTurnID(s.slotCtx, turnID))
+	if in.Proactive {
+		// 主动轮：agent 层据此收窄工具白名单并抑制空/失败输出。
+		turnCtx = agent.WithProactiveTurn(turnCtx)
+	}
 	s.cancel = cancel
 	s.curTurn = turnID
 	s.mu.Unlock()
@@ -194,7 +198,7 @@ func (s *slot) runTurn(in TurnInput) {
 	sessCtx := scope.WithSession(s.slotCtx, s.sessionID)
 	if _, err := s.manager.store.Append(sessCtx, userMsg); err != nil {
 		cancel()
-		s.finishTurn(turnID, seq, started, "error", err)
+		s.finishTurn(turnID, seq, started, "error", err, in.Proactive)
 		return
 	}
 	s.mu.Lock()
@@ -217,11 +221,12 @@ func (s *slot) runTurn(in TurnInput) {
 		}
 	}
 	cancel()
-	s.finishTurn(turnID, seq, started, status, err)
+	s.finishTurn(turnID, seq, started, status, err, in.Proactive)
 }
 
 // finishTurn 写 turn_end 控制行并广播终局；幂等（重复调用只发一次）。
-func (s *slot) finishTurn(turnID string, seq int, started time.Time, status string, err error) {
+// proactive 轮跳过 OnTurnComplete（主动轮不触发 AI 命名等后置钩子）。
+func (s *slot) finishTurn(turnID string, seq int, started time.Time, status string, err error, proactive bool) {
 	outcome := TurnOutcome{
 		Status:   status,
 		TurnSeq:  seq,
@@ -260,7 +265,7 @@ func (s *slot) finishTurn(turnID string, seq int, started time.Time, status stri
 
 	// 成功轮次收尾钩子（AI 命名等后台任务）：异步执行，不阻塞事件流；
 	// 只挑 completed——interrupted/error 的残轮不构成"完整一轮"。
-	if status == "completed" {
+	if status == "completed" && !proactive {
 		if fn := s.manager.OnTurnComplete; fn != nil {
 			key, sid := s.key, s.sessionID
 			go fn(key, sid)
@@ -489,6 +494,29 @@ func (m *Manager) SubscribeLive(ctx context.Context, key ChatKey) (<-chan Event,
 		}
 	}()
 	return out, latest, nil
+}
+
+// ActiveChat 报告该 (tenant, channel, chat_id) 下是否有任一槽位在跑或排队。
+// 主动唤醒的活跃对话保护用它：调用方只有 chat 级身份（wake intent 不
+// 依赖完整 ChatKey 的 SubjectID 对齐），不能因 key 字段差异漏判忙碌。
+func (m *Manager) ActiveChat(tenant, channel, chatID string) bool {
+	m.mu.Lock()
+	slots := make([]*slot, 0, len(m.slots))
+	for k, s := range m.slots {
+		if k.TenantID == tenant && k.Channel == channel && k.ChatID == chatID {
+			slots = append(slots, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range slots {
+		s.mu.Lock()
+		busy := s.busy
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
 }
 
 // Active 报告该 chat 是否有在跑或排队的轮次（给 GET /v1/chats 列表用）。

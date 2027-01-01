@@ -36,11 +36,21 @@ type Task struct {
 	ChatID    string     `json:"chatId,omitempty"`    // 创建时所在 chat；空则点火时回落到该租户最近会话
 	CreatedAt time.Time  `json:"createdAt"`           // 锚点：漏跑检测与首次点火时间计算
 	LastFired *time.Time `json:"lastFired,omitempty"` // 最近一次点火时间，重启后据此重排周期任务
+	// Origin 标记排程来源：空或 OriginUser 是用户明确要求的提醒（不占
+	// 主动配额）；OriginSelf 是模型自己决定要做的事（计入主动配额）。
+	// omitempty 保证默认调用落盘内容与旧文件逐位一致。
+	Origin string `json:"origin,omitempty"`
 
 	// Durable 仅运行时使用：true 写入 cron_tasks.json，false 只进进程
 	// 内存。文件内不写此字段——落盘即 durable。
 	Durable bool `json:"-"`
 }
+
+// Origin 是 Task.Origin 的取值：cron_create 的 origin 参数。
+const (
+	OriginUser = "user_reminder" // 用户明确要求的提醒（默认，不占主动配额）
+	OriginSelf = "self"          // 模型自建的排程（计入主动配额）
+)
 
 // Location 返回任务的求值时区；空 TZ 回落本地，非法 TZ 同样回落本地
 // （加载时已校验剔除，此处仅防御，不重复告警）。

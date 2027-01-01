@@ -42,6 +42,7 @@ import (
 	"runeharness/internal/session/sqlite"
 	"runeharness/internal/skill"
 	"runeharness/internal/tools"
+	"runeharness/internal/wake"
 
 	// 容器运行时（alpine）没有 zoneinfo，time.LoadLocation 对任何命名时区
 	// 都报 invalid（cron_create tz 参数实测踩中）；嵌入 tzdata 一劳永逸。
@@ -127,25 +128,51 @@ func main() {
 		env.Skills = skill.Catalog(skill.Scan(filepath.Join(home, ".agents", "skills")))
 	}
 
+	// 主动唤醒（#28）默认关闭；打开后在同一 sessions.db 建 wake 表，并经
+	// cron 调度器 tick（属主锁内）评估到期意图。打开失败降级为关闭。
+	var wakeStore *wake.Store
+	var wakeLimits wake.Limits
+	if cfg.Proactive {
+		wakeLimits = wake.LimitsFromEnv()
+		ws, werr := wake.Open(dbPath)
+		if werr != nil {
+			slog.Warn("proactive disabled: open wake store failed", "err", werr)
+		} else {
+			wakeStore = ws
+			defer ws.Close()
+		}
+	}
 	// cron 持久化任务随 workspace；属主锁同 CLI 语义。到点后由 CronRunner
 	// 拉起一轮 agent，结果写入对应 chat。notify outbox 不再写 cron 事件。
 	cronStore := cron.Open(filepath.Join(filepath.Dir(dbPath), "cron_tasks.json"))
 	var cronSched *cron.Scheduler
 	var cronRun *runner.CronRunner
+	var wakeEval *wake.Evaluator
+	var wakeRun *wake.Runner
 	if cfg.Cron && cronStore != nil {
 		// 调度器以部署唯一租户 + 进程 workspace 看任务（FileTasks/Remove
 		// 都按 scope 过滤），与 durable 任务落盘打标一致才能点火/焚毁。
 		// 调度器跑在 system scope：枚举全租户任务，点火时按任务自带
 		// tenant 路由到对应 chat；fallbackTenant 只用于任务缺 tenant 的遗留数据。
 		cronCtx := scope.WithScope(context.Background(), gwScope)
-		cronSched = cron.NewScheduler(cronStore, cronCtx, cron.Config{
+		cronCfg := cron.Config{
 			LockPath: filepath.Join(filepath.Dir(dbPath), cron.LockFileName(wd)),
 			OnFire: cronFireHandler(func(cron.Event) {
 				if cronRun != nil {
 					cronRun.Kick()
 				}
 			}),
-		})
+		}
+		if wakeStore != nil {
+			// 主动唤醒评估挂在属主 tick 上（节流在 Evaluator.Tick 内）。
+			// 关闭时 OnTick 为 nil，调度器行为与之前逐位一致。
+			cronCfg.OnTick = func(now time.Time) {
+				if wakeEval != nil {
+					wakeEval.Tick(now)
+				}
+			}
+		}
+		cronSched = cron.NewScheduler(cronStore, cronCtx, cronCfg)
 	}
 
 	// 记忆层：dream 提取可换轻量模型，默认复用主模型。
@@ -184,7 +211,12 @@ func main() {
 	// bot 工具面（issue #14）：只保留只读 memory、cron 三件套与
 	// get_current_time；run_command/文件读写/后台任务/compact/子代理/todo
 	// 不进 bot，运维能力留给独立的 admin bot。
-	registry := tools.NewRegistry(botTools(mem, cronStore)...)
+	// 主动唤醒打开时额外注册 wake_note（默认关闭不注册，行为与之前一致）。
+	botToolSet := botTools(mem, cronStore)
+	if wakeStore != nil {
+		botToolSet = append(botToolSet, wake.NoteTool{S: wakeStore, Limits: wakeLimits})
+	}
+	registry := tools.NewRegistry(botToolSet...)
 
 	// bot 工具全部在 safe 名单；ask 回调仍由 slot 提供兜底（runner 路由到
 	// 客户端），名单外的调用一律弹确认。
@@ -210,6 +242,7 @@ func main() {
 		"soul", soulInfo(),
 		"tools", toolNames(registry),
 		"auto_compact", cfg.AutoCompact,
+		"proactive", cfg.Proactive,
 	)
 
 	// AI 命名（ALF-130）：成功轮次结束后异步生成 ≤12 字标题写回 sessions.title。
@@ -370,8 +403,25 @@ func main() {
 		},
 	}, store, store)
 
+	// 主动唤醒投递侧：评估器只认领并排进调度器 pending 队列；投递侧在
+	// WakeHandler 里复查硬过滤 → gate → GO 才 Submit(Hidden:true)。
+	if wakeStore != nil && cronSched != nil {
+		var memSrc wake.MemorySource
+		if mem != nil {
+			memSrc = mem
+		}
+		wakeRun = wake.NewRunner(wakeStore, mgr, store, memSrc, model, wakeLimits, wake.RunnerConfig{
+			Channel: "bear", Workspace: wd,
+		})
+		wakeEval = wake.NewEvaluator(wakeStore, wakeLimits, "bear",
+			func(tenant, chatID string) bool { return mgr.ActiveChat(tenant, "bear", chatID) },
+			func(id string) { cronSched.Enqueue(cron.Event{WakeID: id}) })
+	} else if cfg.Proactive && wakeStore != nil {
+		slog.Warn("proactive disabled: cron scheduler is off (RUNE_CRON=0)")
+	}
+
 	if cronSched != nil {
-		cronRun = runner.NewCronRunner(mgr, cronSched, store, runner.CronRunnerConfig{
+		cronRunCfg := runner.CronRunnerConfig{
 			Channel:        "bear",
 			FallbackTenant: fallbackTenant,
 			ListChats: func(tenant string) []runner.ChatKey {
@@ -393,7 +443,20 @@ func main() {
 				}
 				return out
 			},
-		})
+		}
+		if wakeRun != nil {
+			cronRunCfg.WakeHandler = wakeRun.Handle
+			// 模型自建的 cron（origin=self）计入主动配额：成功送达后记一条
+			// sent 到 wake_log，后续 wake intent 的每日上限/最小间隔会把它算进去。
+			// 用户明确要求的提醒（默认 origin）不记。
+			cronRunCfg.OnDelivered = func(key runner.ChatKey, ev cron.Event) {
+				if err := wake.RecordCronDelivery(context.Background(), wakeStore,
+					key.TenantID, key.ChatID, ev.Task.ID, ev.Task.Origin); err != nil {
+					slog.Warn("wake: log self cron send failed", "task", ev.Task.ID, "err", err)
+				}
+			}
+		}
+		cronRun = runner.NewCronRunner(mgr, cronSched, store, cronRunCfg)
 		go cronRun.Run(context.Background())
 		go cronSched.Run(context.Background())
 	}
