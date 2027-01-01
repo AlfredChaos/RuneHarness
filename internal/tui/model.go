@@ -370,10 +370,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLine(m.rowNote("✘", "dream failed: "+msg.err.Error()))
 		case msg.stats.Skipped != "":
 			m.appendLine(m.rowNote("·", "dream skipped: "+msg.stats.Skipped))
+			m.appendPreview(msg.stats)
+		case msg.stats.DryRun:
+			m.appendLine(m.rowNote("✦", fmt.Sprintf(
+				"dream dry-run (not persisted): %d sessions, %d rows, %d preview ops",
+				msg.stats.Sessions, msg.stats.Rows, len(msg.stats.Preview))))
+			m.appendPreview(msg.stats)
 		default:
 			m.appendLine(m.rowNote("✦", fmt.Sprintf(
 				"dreamed: %d sessions, %d rows → %d ops, %d merged",
 				msg.stats.Sessions, msg.stats.Rows, msg.stats.OpsApplied, msg.stats.TidyMerged)))
+			m.appendPreview(msg.stats)
 		}
 		m.layout()
 		return m, nil
@@ -606,7 +613,7 @@ func (m *Model) runSlash(input string) tea.Cmd {
 	case "compact":
 		return m.runCompact(arg)
 	case "dream":
-		return m.runDream()
+		return m.runDream(arg)
 	case "memory":
 		return m.runMemory()
 	case "tasks":
@@ -640,9 +647,11 @@ func (m *Model) runCompact(extra string) tea.Cmd {
 	})
 }
 
-// runDream 执行 /dream：轮间手动触发记忆消化（manual 只过锁）。消化在
-// 后台 goroutine 跑，完成经 dreamDoneMsg 回报。
-func (m *Model) runDream() tea.Cmd {
+// runDream 执行 /dream [--dry-run] [--verify]：轮间手动触发记忆消化
+// （manual 只过锁）。--dry-run 只打印 ops 预览不落库；--verify 额外强制
+// 复验 pass（抽 3–5 条回原文校验）。消化在后台 goroutine 跑，完成经
+// dreamDoneMsg 回报。
+func (m *Model) runDream(arg string) tea.Cmd {
 	if m.mem == nil {
 		m.appendLine(m.rowNote("✘", "memory is not enabled"))
 		return nil
@@ -651,13 +660,36 @@ func (m *Model) runDream() tea.Cmd {
 		m.appendLine(m.rowNote("·", "busy — try /dream again when idle"))
 		return nil
 	}
+	opts := memory.DreamOpts{Manual: true, AllowDelete: true}
+	for _, f := range strings.Fields(arg) {
+		switch f {
+		case "--dry-run", "-n":
+			opts.DryRun = true
+		case "--verify":
+			opts.Verify = true
+		default:
+			m.appendLine(m.rowNote("✘", "usage: /dream [--dry-run] [--verify]"))
+			return nil
+		}
+	}
 	ctx, cancel := context.WithCancel(scope.WithScope(context.Background(), m.sc))
 	m.busy, m.busySince, m.activity, m.cancel = true, time.Now(), "dreaming", cancel
 	m.layout()
 	return tea.Batch(m.spinner.Tick, func() tea.Msg {
-		st, err := m.mem.Dream(ctx, true)
+		st, err := m.mem.DreamOpts(ctx, opts)
 		return dreamDoneMsg{stats: st, err: err}
 	})
+}
+
+// appendPreview 把 /dream --dry-run 的 ops/判定预览逐行打进对话区。
+func (m *Model) appendPreview(stats memory.Stats) {
+	for _, line := range stats.Preview {
+		m.appendLine(dimStyle.Render("  " + line))
+	}
+	if v := stats.Verify; v.Sampled > 0 {
+		m.appendLine(m.rowNote("·", fmt.Sprintf("verify: %d sampled (%d confirm, %d correct, %d stale)",
+			v.Sampled, v.Confirmed, v.Corrected, v.Stale)))
+	}
 }
 
 // runMemory 执行 /memory：把当前空间的记忆索引打进对话区（本地查询，不阻塞）。

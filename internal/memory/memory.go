@@ -116,7 +116,30 @@ func (m *Memory) InjectOnce(ctx context.Context, prompt string) (string, string)
 		"index_bytes", r.IndexBytes, "body_bytes", r.BodyBytes,
 		"dropped", len(r.Dropped), "missing_l0", len(r.MissingL0),
 		"reason", injectReason(first, dirty))
+	m.recordInjected(ctx, r)
 	return prompt + "\n\n" + r.Text, ""
+}
+
+// recordInjected 记下本轮注入的条目名：刷 last_accessed（使用信号，供
+// dream 决定复验顺序 / L1 常驻名单 / 冷却节奏）并进每轮总账日志。
+func (m *Memory) recordInjected(ctx context.Context, r Rendered) {
+	if len(r.Injected) == 0 {
+		return
+	}
+	m.noteUsage(ctx, r.Injected, false)
+	sc, _ := scope.FromContext(ctx)
+	slog.Info("memory: usage", "turn", scope.TurnIDFromContext(ctx),
+		"session", sc.SessionID, "injected", "["+strings.Join(r.Injected, ",")+"]")
+}
+
+// noteUsage 写使用信号：注入只刷 last_accessed，memory read 命中另加 read_count。
+func (m *Memory) noteUsage(ctx context.Context, names []string, read bool) {
+	if len(names) == 0 {
+		return
+	}
+	if err := m.store.TouchUsage(ctx, names, read); err != nil {
+		slog.Warn("memory: usage touch failed", "err", err)
+	}
 }
 
 // injectReason 区分注入动机，仅用于日志。
@@ -138,11 +161,12 @@ type Rendered struct {
 	IndexBytes  int      // L2 索引段字节数（日志口径）
 	Dropped     []string // 因预算/单条上限未进常驻或索引截断的记忆名；不再静默丢
 	MissingL0   []string // L0 校验告警：配置的 L0 缺失或 SOUL 引用不在 L0 的名字
+	Injected    []string // 进注入块的条目名（L0+L1 正文 + L2 索引），使用信号用
 	Version     int64    // memory_log 最大 id，即"记忆是否变了"的序号
 }
 
-// Render 返回本空间的记忆块与其版本号。runebot 每轮调用：Version 与缓存
-// 不同才重建 system——dream 写完规则，下一轮对话立即生效，位置固定在最前。
+// Render 返回本空间的记忆块与其版本号，不记使用信号——只读调用方（gate
+// rules、预览、测试）用它：渲染不等于真的把块注入了 system。
 func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 	r, err := m.renderInject(ctx)
 	if err != nil {
@@ -153,6 +177,18 @@ func (m *Memory) Render(ctx context.Context) (Rendered, error) {
 		return Rendered{}, err
 	}
 	r.Version = v
+	return r, nil
+}
+
+// RenderForSystem 在把记忆块真正放进 system 时用（runebot 每轮重建）：在
+// Render 基础上记使用信号——last_accessed=now 与每轮 injected=[...] 总账。
+// gate 等只读渲染必须走 Render，不能算作注入。
+func (m *Memory) RenderForSystem(ctx context.Context) (Rendered, error) {
+	r, err := m.Render(ctx)
+	if err != nil {
+		return Rendered{}, err
+	}
+	m.recordInjected(ctx, r)
 	return r, nil
 }
 

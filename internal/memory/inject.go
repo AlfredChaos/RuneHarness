@@ -108,6 +108,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 	}
 
 	var dropped []string
+	var injectedOrder []string // 进注入块的条目名（使用信号：注入即 last_accessed）
 	seenDropped := map[string]bool{}
 	addDropped := func(name string) {
 		if seenDropped[name] {
@@ -137,6 +138,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 		l0Blocks = append(l0Blocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
 		injected[r.Name] = true
+		injectedOrder = append(injectedOrder, r.Name)
 		l0Bytes += len(r.Body)
 	}
 
@@ -162,6 +164,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: body})
 		injected[r.Name] = true
+		injectedOrder = append(injectedOrder, r.Name)
 		pinnedBytes += len(body)
 		break // 只取第一个存在的画像主条
 	}
@@ -183,9 +186,11 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
 		injected[r.Name] = true
+		injectedOrder = append(injectedOrder, r.Name)
 		pinnedBytes += len(r.Body)
 	}
-	// 其余常驻类型条目按 tier → updated_at 倒序填 L1；装不下跳过并记 dropped。
+	// 其余常驻类型条目按 tier → 使用信号（read_count / last_accessed）→
+	// updated_at 倒序填 L1；装不下跳过并记 dropped。
 	var candidates []Header
 	for _, h := range heads {
 		if injected[h.Name] || skipFill[h.Name] {
@@ -196,7 +201,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 		candidates = append(candidates, h)
 	}
-	sortByTier(candidates, m.prof.Order)
+	sortL1(candidates, m.prof.Order)
 	for _, h := range candidates {
 		r, ok := rowByName[h.Name]
 		if !ok {
@@ -208,6 +213,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
 		injected[r.Name] = true
+		injectedOrder = append(injectedOrder, r.Name)
 		pinnedBytes += len(r.Body)
 	}
 
@@ -219,6 +225,9 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		}
 	}
 	sortByTier(remaining, m.prof.Order)
+	for _, h := range remaining {
+		injectedOrder = append(injectedOrder, h.Name)
+	}
 	indexBlock, truncated := renderIndex(remaining, cfg.MaxIndexBytes)
 	for _, name := range truncated {
 		addDropped(name)
@@ -246,6 +255,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		PinnedBytes: pinnedBytes,
 		Dropped:     dropped,
 		MissingL0:   missing,
+		Injected:    injectedOrder,
 	}, nil
 }
 
@@ -302,6 +312,33 @@ func formatBytes(n int) string {
 	}
 	b.WriteString(" B")
 	return b.String()
+}
+
+// sortL1 是 L1 常驻名单的排序：tier 升序，同 tier 内先按使用信号
+// （read_count 高者、last_accessed 近者优先——常用的条目留在常驻名单），
+// 再按 updated_at 倒序。使用信号全为零时与 sortByTier 完全一致。
+func sortL1(heads []Header, order []string) {
+	tier := func(typ string) int {
+		for i, t := range order {
+			if t == typ {
+				return i
+			}
+		}
+		return len(order)
+	}
+	sort.SliceStable(heads, func(i, j int) bool {
+		a, b := heads[i], heads[j]
+		if ta, tb := tier(a.Type), tier(b.Type); ta != tb {
+			return ta < tb
+		}
+		if a.ReadCount != b.ReadCount {
+			return a.ReadCount > b.ReadCount
+		}
+		if !a.LastAccessed.Equal(b.LastAccessed) {
+			return a.LastAccessed.After(b.LastAccessed)
+		}
+		return a.UpdatedAt.After(b.UpdatedAt)
+	})
 }
 
 // sortByTier 按画像 Order 的 tier 升序、同 tier 内 updated_at 倒序排列

@@ -170,10 +170,14 @@ func logMemoryCall(ctx context.Context, op, name, out string, miss bool) {
 		bytes = 0
 	}
 	sc, _ := scope.FromContext(ctx)
-	slog.Info("memory: call",
-		"op", op, "name", name, "bytes", bytes,
+	args := []any{"op", op, "name", name, "bytes", bytes,
 		"turn", scope.TurnIDFromContext(ctx),
-		"miss", miss, "session", sc.SessionID)
+		"miss", miss, "session", sc.SessionID}
+	if op == "read" && !miss {
+		// 每轮总账的 read=[...] 字段：本轮 memory read 实际用到的条目名。
+		args = append(args, "read", "["+name+"]")
+	}
+	slog.Info("memory: call", args...)
 }
 
 func (t memTool) save(ctx context.Context, in toolArgs) (string, error) {
@@ -277,6 +281,10 @@ func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 		return "", false, err
 	}
 	out, err := renderReadPage(r, in.Offset)
+	if err == nil {
+		// 读命中记使用信号：read_count+1、last_accessed=now（dream 决策用）。
+		t.m.noteUsage(ctx, []string{name}, true)
+	}
 	return out, false, err
 }
 
@@ -352,6 +360,13 @@ func (t memTool) history(ctx context.Context, in toolArgs) (string, error) {
 	for _, c := range changes {
 		fmt.Fprintf(&b, "- #%d %s %s (%s) %s\n", c.ID, c.At.Format("2006-01-02 15:04"),
 			c.Op, c.Sess, c.Reason)
+	}
+	// 复验流水（memory_verify）：判定 + 一句依据，供人工回看/回放。
+	if vers, err := t.m.store.VerifyLog(ctx, name, 10); err == nil {
+		for _, v := range vers {
+			fmt.Fprintf(&b, "- verify %s %s — %s\n", v.Verdict,
+				v.At.Format("2006-01-02 15:04"), v.Reason)
+		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }

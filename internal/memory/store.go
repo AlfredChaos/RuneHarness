@@ -35,6 +35,11 @@ type Row struct {
 	UpdatedAt     time.Time
 	InvalidAt     time.Time // 非零 = 已软失效（forget/supersede），行保留供 history 追溯
 	InvalidReason string    // 失效原因
+	// 使用与复验信号（issue #19）：注入/read 记 last_accessed，memory read
+	// 命中累加 read_count；复验 pass 记 last_verified。
+	LastAccessed time.Time
+	ReadCount    int
+	LastVerified time.Time
 }
 
 // Invalid 报告该条已软失效（不再进索引、正文与候选集）。
@@ -48,6 +53,11 @@ type Header struct {
 	Descr     string
 	SizeBytes int
 	UpdatedAt time.Time
+	// 使用与复验信号：L1 常驻名单按 read_count/last_accessed 排；复验 pass
+	// 按 last_verified 判 30 天未验。
+	LastAccessed time.Time
+	ReadCount    int
+	LastVerified time.Time
 }
 
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。
@@ -72,18 +82,23 @@ type Op struct {
 	Body        string   `json:"body"`
 	Entities    []string `json:"entities"`
 	Related     []string `json:"related"`
-	Target      string   `json:"target"` // merge-into 的目标名
-	Reason      string   `json:"reason"` // supersede/merge-into 必填
-	SourceMsgID int64    `json:"-"`      // 来源消息 id；由 dream 批次注入，模型不可指定
+	Target      string   `json:"target"`        // merge-into 的目标名
+	Reason      string   `json:"reason"`        // supersede/merge-into 必填
+	SourceMsgID int64    `json:"-"`             // 来源消息 id；由 dream 批次注入，模型不可指定
+	SourceSess  string   `json:"-"`             // 来源会话 id；跨会话合并批次按 src 标签解析后回填
+	SourceTag   string   `json:"src,omitempty"` // 合并批次里模型标的会话标号，解析后清空
 }
 
 // Stats 是一次 dream 的统计结果。
 type Stats struct {
-	Sessions   int    // 消化过的会话数
-	Rows       int    // 消化过的原始行数
-	OpsApplied int    // 应用的记忆操作数（不含整理）
-	TidyMerged int    // 整理阶段删除的条目数
-	Skipped    string // 未执行的原因（非空表示被门拦下）
+	Sessions   int         // 消化过的会话数
+	Rows       int         // 消化过的原始行数
+	OpsApplied int         // 应用的记忆操作数（不含整理）
+	TidyMerged int         // 整理阶段删除的条目数
+	Verify     VerifyStats // 本轮复验结果（Sampled=0 表示未跑）
+	Preview    []string    // dry-run 预览行（只打印不落库）
+	DryRun     bool        // 本次是干跑（无任何持久化副作用）
+	Skipped    string      // 未执行的原因（非空表示被门拦下）
 }
 
 // Store 是记忆存储面。租户与空间由实现方从 ctx 的 scope 及画像解析——
@@ -116,6 +131,15 @@ type Store interface {
 	// Meta/SetMeta 读写本空间的 KV 状态（游标、锁、熔断计数）。
 	Meta(ctx context.Context, key string) (string, error)
 	SetMeta(ctx context.Context, key, val string) error
+	// TouchUsage 记录条目被使用：last_accessed=now；read=true 时 read_count+1。
+	// 未命中的名字忽略（不存在的条目只影响 0 行）。
+	TouchUsage(ctx context.Context, names []string, read bool) error
+	// MarkVerified 把 names 的 last_verified 记成 at（复验过即更新，不论判定）。
+	MarkVerified(ctx context.Context, names []string, at time.Time) error
+	// RecordVerify 落一条复验判定（含原文证据，供回放）。
+	RecordVerify(ctx context.Context, v VerifyRecord) error
+	// VerifyLog 返回一条记忆的复验流水（新在前）。
+	VerifyLog(ctx context.Context, name string, limit int) ([]VerifyRecord, error)
 	// Version 返回本空间记忆的最新变更序号（memory_log 最大 id）；
 	// 无变更时为 0。用作"记忆是否变了"的轻量判据——读侧每轮比价，
 	// 变了才重渲染注入块。
