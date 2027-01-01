@@ -126,6 +126,153 @@ func TestProposeSupersedeCrossNameInvalidatesOld(t *testing.T) {
 	}
 }
 
+// 线上事故回归（issue #39）：ask 时目标是 boyfriend-cat，确认轮模型在
+// related 里加 life-habits 不能把落库目标挤走；life-habits 必须保持有效。
+func TestProposeConfirmLandsOnPendingTargetNotRelated(t *testing.T) {
+	m, ctx := newCompanionMem(t, testSoul)
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "boyfriend-cat", Type: "persona",
+			Descr: "男友和猫：男朋友是程序员，家里有只猫", Body: "男朋友是程序员，我们养了一只猫"},
+		{Kind: "upsert", Name: "life-habits", Type: "persona",
+			Descr: "生活习惯：晚睡晚起", Body: "习惯晚睡晚起，周末补觉"},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	tool := m.ChatTool()
+	base := `"op":"propose","name":"alfred-job-programmer","type":"persona",` +
+		`"description":"男朋友是程序员","body":"男朋友是程序员，写 Go 后端",` +
+		`"reason":"用户主动要求记一下"`
+	out := runPropose(t, tool, ctx, `{`+base+`}`)
+	for _, want := range []string{"decision: ask", "target: boyfriend-cat", "question: 和《boyfriend-cat》冲突"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("ask missing %q:\n%s", want, out)
+		}
+	}
+	// 确认轮：模型额外把 life-habits 放进 related（此前会把 4 分目标挤掉）。
+	out = runPropose(t, tool, ctx, `{`+base+`,"related":["life-habits"],"confirm":true}`)
+	for _, want := range []string{"decision: supersede", "target: boyfriend-cat", "status: saved"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("confirm missing %q:\n%s", want, out)
+		}
+	}
+	row, err := m.store.Get(ctx, "alfred-job-programmer")
+	if err != nil || row.Invalid() || row.Supersedes != "boyfriend-cat" {
+		t.Fatalf("new row should supersede boyfriend-cat: %+v err=%v", row, err)
+	}
+	old, _ := m.store.Get(ctx, "boyfriend-cat")
+	if !old.Invalid() {
+		t.Fatalf("boyfriend-cat should be invalidated: %+v", old)
+	}
+	habits, _ := m.store.Get(ctx, "life-habits")
+	if habits.Invalid() || habits.Body != "习惯晚睡晚起，周末补觉" {
+		t.Fatalf("life-habits must stay active and untouched: %+v", habits)
+	}
+}
+
+// confirm 时 pending 记录的 target 已被删除/失效，或与本次提案明显不符：
+// 不落库，绝不换目标写库。
+func TestProposeConfirmRequiresValidPendingTarget(t *testing.T) {
+	seed := func(t *testing.T, m *Memory, ctx context.Context) {
+		t.Helper()
+		if err := m.store.ApplyOps(ctx, []Op{
+			{Kind: "upsert", Name: "boyfriend-cat", Type: "persona",
+				Descr: "男友和猫：男朋友是程序员，家里有只猫", Body: "男朋友是程序员，我们养了一只猫"},
+			{Kind: "upsert", Name: "life-habits", Type: "persona",
+				Descr: "生活习惯：晚睡晚起", Body: "习惯晚睡晚起"},
+		}, "s1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := `"op":"propose","name":"alfred-job-programmer","type":"persona",` +
+		`"description":"男朋友是程序员","body":"男朋友是程序员，写 Go 后端",` +
+		`"reason":"用户主动要求记一下"`
+	ask := func(t *testing.T, m *Memory, ctx context.Context) {
+		t.Helper()
+		out := runPropose(t, m.ChatTool(), ctx, `{`+base+`}`)
+		if !strings.Contains(out, "decision: ask") || !strings.Contains(out, "target: boyfriend-cat") {
+			t.Fatalf("setup ask: \n%s", out)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		before  func(t *testing.T, m *Memory, ctx context.Context)
+		confirm string
+	}{
+		{
+			name: "target-deleted",
+			before: func(t *testing.T, m *Memory, ctx context.Context) {
+				if err := m.store.ApplyOps(ctx, []Op{{Kind: "delete", Name: "boyfriend-cat"}}, "s1"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			confirm: `{` + base + `,"related":["life-habits"],"confirm":true}`,
+		},
+		{
+			name: "target-invalidated",
+			before: func(t *testing.T, m *Memory, ctx context.Context) {
+				if err := m.store.ApplyOps(ctx, []Op{{Kind: "invalidate", Name: "boyfriend-cat", Reason: "forgotten"}}, "s1"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			confirm: `{` + base + `,"related":["life-habits"],"confirm":true}`,
+		},
+		{
+			name:   "proposal-mismatch",
+			before: func(t *testing.T, m *Memory, ctx context.Context) {},
+			confirm: `{"op":"propose","name":"alfred-job-programmer","type":"persona",` +
+				`"description":"周末爱看电影","body":"周末喜欢一个人看电影",` +
+				`"reason":"用户确认","related":["life-habits"],"confirm":true}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, ctx := newCompanionMem(t, testSoul)
+			seed(t, m, ctx)
+			ask(t, m, ctx)
+			tc.before(t, m, ctx)
+			out := runPropose(t, m.ChatTool(), ctx, tc.confirm)
+			if !strings.Contains(out, "decision: reject") || !strings.Contains(out, "status: not_saved") {
+				t.Fatalf("confirm must not land:\n%s", out)
+			}
+			if _, err := m.store.Get(ctx, "alfred-job-programmer"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("proposal must not be saved: err=%v", err)
+			}
+			habits, _ := m.store.Get(ctx, "life-habits")
+			if habits.Invalid() {
+				t.Fatalf("life-habits must not be replaced: %+v", habits)
+			}
+		})
+	}
+}
+
+// related-only 命中只是候选入池理由，不算同题冲突：新条应能直接 add。
+func TestProposeRelatedOnlyIsNotConflict(t *testing.T) {
+	m, ctx := newCompanionMem(t, testSoul)
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "upsert", Name: "life-habits", Type: "persona",
+		Descr: "生活习惯：晚睡晚起", Body: "习惯晚睡晚起",
+		Entities: []string{"user"},
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	out := runPropose(t, m.ChatTool(), ctx,
+		`{"op":"propose","name":"weekend-movies","type":"persona",`+
+			`"description":"周末爱看电影","body":"周末喜欢一个人看电影",`+
+			`"reason":"用户提到","entities":["user"],"related":["life-habits"]}`)
+	if !strings.Contains(out, "decision: add") || !strings.Contains(out, "status: saved") {
+		t.Fatalf("related-only should add, not conflict:\n%s", out)
+	}
+	row, err := m.store.Get(ctx, "weekend-movies")
+	if err != nil || row.Invalid() {
+		t.Fatalf("new row not saved: %+v err=%v", row, err)
+	}
+	habits, _ := m.store.Get(ctx, "life-habits")
+	if habits.Invalid() {
+		t.Fatalf("related-only target must stay valid: %+v", habits)
+	}
+}
+
 func TestProposeConflictAsksThenConfirms(t *testing.T) {
 	m, ctx := newTestMem(t)
 	tool := m.ChatTool()

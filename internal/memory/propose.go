@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -67,6 +68,21 @@ func (v Verdict) Render() string {
 
 const pendingPrefix = "propose_pending:"
 
+// 排队确认记录里的目标种类：row 指向库里已存在的旧条（冲突对象/同名旧条），
+// rule 指向 L0 规则名（可能只存在于画像配置，未必有库行）。confirm=true 按
+// 这里的 target 落库，不允许重新解析出另一个目标。
+const (
+	targetKindRow  = "row"
+	targetKindRule = "rule"
+)
+
+// pendingRecord 是排队的确认记录：Op 平铺序列化（兼容旧记录），附加 ask 时
+// 回答的用户确认对象 target（Op.Target）与 target_kind。
+type pendingRecord struct {
+	Op
+	TargetKind string `json:"target_kind,omitempty"`
+}
+
 func pendingKey(name string) string { return pendingPrefix + name }
 
 // hasPending 报告 name 是否有等待用户确认的提案（confirm=true 的前置）。
@@ -74,28 +90,38 @@ func (m *Memory) hasPending(ctx context.Context, name string) bool {
 	return m.pendingFor(ctx, name, "")
 }
 
+// pendingRecordFor 读取 name 的排队确认记录；缺失或损坏返回 false。
+func (m *Memory) pendingRecordFor(ctx context.Context, name string) (pendingRecord, bool) {
+	v, err := m.store.Meta(ctx, pendingKey(name))
+	if err != nil || v == "" {
+		return pendingRecord{}, false
+	}
+	var rec pendingRecord
+	if json.Unmarshal([]byte(v), &rec) != nil {
+		return pendingRecord{}, false
+	}
+	return rec, true
+}
+
 // pendingFor 报告 name 是否有指定种类（propose / invalidate）的排队确认；
 // confirm=true 必须命中对应种类，propose 的排队不能给 forget 放行。
 func (m *Memory) pendingFor(ctx context.Context, name, kind string) bool {
-	v, err := m.store.Meta(ctx, pendingKey(name))
-	if err != nil || v == "" {
+	rec, ok := m.pendingRecordFor(ctx, name)
+	if !ok {
 		return false
 	}
 	if kind == "" {
 		return true
 	}
-	var p Op
-	if json.Unmarshal([]byte(v), &p) != nil {
-		return false
-	}
-	return p.Kind == kind
+	return rec.Kind == kind
 }
 
-func (m *Memory) queuePending(ctx context.Context, p Op) {
+func (m *Memory) queuePending(ctx context.Context, p Op, targetKind string) {
 	if p.Kind == "" {
 		p.Kind = "propose"
 	}
-	b, err := json.Marshal(p)
+	rec := pendingRecord{Op: p, TargetKind: targetKind}
+	b, err := json.Marshal(rec)
 	if err == nil {
 		err = m.store.SetMeta(ctx, pendingKey(p.Name), string(b))
 	}
@@ -161,14 +187,19 @@ func (m *Memory) adjudicate(ctx context.Context, p Op, confirm bool) (Verdict, e
 	if isOneOff(p.Descr) || isOneOff(p.Body) {
 		return reject("one-off statement")
 	}
-	if confirm && !m.pendingFor(ctx, p.Name, "propose") {
-		return reject("no pending proposal for " + p.Name + "; ask the user first")
+	var pending pendingRecord
+	if confirm {
+		rec, ok := m.pendingRecordFor(ctx, p.Name)
+		if !ok || rec.Kind != "propose" {
+			return reject("no pending proposal for " + p.Name + "; ask the user first")
+		}
+		pending = rec
 	}
-	confirmed := confirm && m.pendingFor(ctx, p.Name, "propose")
+	confirmed := confirm
 
 	// L0 规则（story-rules）改动必须经用户明确确认；未确认只排队并问一句。
 	if m.isL0(p.Name) && !confirmed {
-		return m.ask(ctx, p, p.Name, "L0 rule needs explicit user confirmation",
+		return m.ask(ctx, p, p.Name, targetKindRule, "L0 rule needs explicit user confirmation",
 			fmt.Sprintf("修改规则《%s》需要你确认，确认吗？", p.Name)), nil
 	}
 
@@ -180,6 +211,52 @@ func (m *Memory) adjudicate(ctx context.Context, p Op, confirm bool) (Verdict, e
 	for _, r := range rows {
 		byName[r.Name] = r
 	}
+	if confirmed {
+		// confirm=true 只按 ask 时记录的目标落库：目标缺失/已删/已失效/与本次
+		// 提案明显不符都拒绝，绝不重新 pickConflict 换目标写库。
+		target := CleanName(pending.Target)
+		if target == "" {
+			return reject("pending proposal has no target; submit without confirm to ask again")
+		}
+		if pending.TargetKind == targetKindRule {
+			if target != p.Name {
+				return reject("pending target 《" + target + "》 does not match this proposal; ask the user again")
+			}
+			// L0 规则可能只存在于画像配置：确认后按自身名字落库，不去取代别的条目。
+			if old, ok := byName[p.Name]; ok {
+				return m.adjudicateExisting(ctx, p, old, true)
+			}
+			if row, err := m.store.Get(ctx, p.Name); err == nil && row.Invalid() {
+				return reject("pending target 《" + target + "》 is no longer active; ask the user again")
+			} else if err != nil && !errors.Is(err, ErrNotFound) {
+				return Verdict{}, err
+			}
+			return m.apply(ctx, p, DecisionAdd, "")
+		}
+		targetRow, err := m.store.Get(ctx, target)
+		if errors.Is(err, ErrNotFound) {
+			return reject("pending target 《" + target + "》 no longer exists; ask the user again")
+		}
+		if err != nil {
+			return Verdict{}, err
+		}
+		if targetRow.Invalid() {
+			return reject("pending target 《" + target + "》 is no longer active; ask the user again")
+		}
+		if target == p.Name {
+			if old, ok := byName[p.Name]; ok {
+				return m.adjudicateExisting(ctx, p, old, true)
+			}
+			return reject("pending target 《" + target + "》 is no longer active; ask the user again")
+		}
+		if _, exists := byName[p.Name]; exists {
+			return reject("proposal name " + p.Name + " already exists; pending target 《" + target + "》 no longer matches; ask the user again")
+		}
+		if conflictScore(p, targetRow) == 0 {
+			return reject("pending target 《" + target + "》 does not match this proposal; ask the user again")
+		}
+		return m.apply(ctx, p, DecisionSupersede, target)
+	}
 	if old, ok := byName[p.Name]; ok {
 		return m.adjudicateExisting(ctx, p, old, confirmed)
 	}
@@ -188,13 +265,13 @@ func (m *Memory) adjudicate(ctx context.Context, p Op, confirm bool) (Verdict, e
 		return m.apply(ctx, p, DecisionAdd, "")
 	}
 	if m.isL0(target.Name) && !confirmed {
-		return m.ask(ctx, p, target.Name, "conflicts with L0 rule; needs explicit user confirmation",
+		return m.ask(ctx, p, target.Name, targetKindRow, "conflicts with L0 rule; needs explicit user confirmation",
 			fmt.Sprintf("和规则《%s》冲突，保留哪个？（修改 L0 规则需要你确认）", target.Name)), nil
 	}
-	if confirmed || hasChangeCue(p.Reason) || hasChangeCue(p.Body) {
+	if hasChangeCue(p.Reason) || hasChangeCue(p.Body) {
 		return m.apply(ctx, p, DecisionSupersede, target.Name)
 	}
-	return m.ask(ctx, p, target.Name, "conflicts with existing memory",
+	return m.ask(ctx, p, target.Name, targetKindRow, "conflicts with existing memory",
 		fmt.Sprintf("和《%s》冲突，保留哪个？", target.Name)), nil
 }
 
@@ -215,12 +292,13 @@ func (m *Memory) adjudicateExisting(ctx context.Context, p Op, old Row, confirme
 	if confirmed || hasChangeCue(p.Reason) || hasChangeCue(p.Body) {
 		return m.apply(ctx, p, DecisionSupersede, old.Name)
 	}
-	return m.ask(ctx, p, old.Name, "conflicts with existing memory",
+	return m.ask(ctx, p, old.Name, targetKindRow, "conflicts with existing memory",
 		fmt.Sprintf("和《%s》冲突，保留哪个？", old.Name)), nil
 }
 
-func (m *Memory) ask(ctx context.Context, p Op, target, reason, question string) Verdict {
-	m.queuePending(ctx, p)
+func (m *Memory) ask(ctx context.Context, p Op, target, targetKind, reason, question string) Verdict {
+	p.Target = target
+	m.queuePending(ctx, p, targetKind)
 	return Verdict{
 		Decision: DecisionAsk, Name: p.Name, Target: target,
 		Reason: reason, Question: question, Queued: true,
@@ -271,8 +349,8 @@ func (m *Memory) apply(ctx context.Context, p Op, d Decision, target string) (Ve
 }
 
 // pickConflict 在候选集（L0/L1 + related/entities 命中）里找与提案同题的
-// 旧条；仅共享实体不算冲突（实体常是 user 这类通用词），还要名称/描述
-// 命中或显式 related 链接。同分时优先 L0/L1。
+// 旧条。候选入池理由不等于冲突对象：只有 name/descr 命中才算同题冲突，
+// related/entities 仅决定谁有资格被比较；同分时 related 链接与 L0/L1 优先。
 func (m *Memory) pickConflict(p Op, rows []Row) (Row, bool) {
 	cfg := m.injectCfg()
 	l1 := map[string]bool{}
@@ -283,7 +361,7 @@ func (m *Memory) pickConflict(p Op, rows []Row) (Row, bool) {
 		l1[pe.Name] = true
 	}
 	var best Row
-	bestScore := 0
+	bestScore, bestTie := 0, -1
 	for _, r := range rows {
 		if r.Name == p.Name {
 			continue
@@ -295,20 +373,33 @@ func (m *Memory) pickConflict(p Op, rows []Row) (Row, bool) {
 			continue
 		}
 		score := conflictScore(p, r)
-		if score > bestScore {
-			best, bestScore = r, score
+		if score == 0 {
+			continue
+		}
+		tie := 0
+		if slices.Contains(p.Related, r.Name) || slices.Contains(r.Related, p.Name) {
+			tie += 2
+		}
+		if m.isL0(r.Name) {
+			tie += 2
+		} else if l1[r.Name] {
+			tie++
+		}
+		if score > bestScore || (score == bestScore && tie > bestTie) {
+			best, bestScore, bestTie = r, score, tie
 		}
 	}
 	return best, bestScore > 0
 }
 
+// conflictScore 只认同题信号：name token 重叠最高，descr token 重叠次之；
+// related 链接只是候选入池理由（同分 tie-break 在 pickConflict），单凭
+// related 命中不算冲突。
 func conflictScore(p Op, r Row) int {
-	switch {
-	case slices.Contains(p.Related, r.Name) || slices.Contains(r.Related, p.Name):
-		return 4
-	case tokenOverlap(p.Name, r.Name) >= 1:
+	if tokenOverlap(p.Name, r.Name) >= 1 {
 		return 3
-	case tokenOverlap(p.Descr, r.Descr) >= 2:
+	}
+	if tokenOverlap(p.Descr, r.Descr) >= 2 {
 		return 2
 	}
 	return 0

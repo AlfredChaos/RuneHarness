@@ -249,7 +249,7 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) 
 		return "refused: reason looks like a credential", false, nil
 	}
 	if t.m.isL0(name) && !in.Confirm {
-		t.m.queuePending(ctx, Op{Kind: "invalidate", Name: name, Reason: reason})
+		t.m.queuePending(ctx, Op{Kind: "invalidate", Name: name, Reason: reason}, "")
 		return fmt.Sprintf("ask: 修改规则《%s》需要你确认，确认吗？"+
 			"（还没失效；用户确认后用 confirm=true 再调用 op=forget）", name), false, nil
 	}
