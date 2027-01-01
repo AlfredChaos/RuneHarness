@@ -145,10 +145,14 @@ type CheckInput struct {
 	Settings       Settings
 	Limits         Limits
 	LastRealUserAt time.Time // 最近一条真实用户消息；零值 = 没有
-	LastSentAt     time.Time // 最近一次主动消息；零值 = 没发过
-	SentToday      int       // 当日已发主动消息数（sent 口径）
-	GateCallsToday int       // 当日 gate 调用数
-	ChatActive     bool      // 该 chat 有在跑或排队的轮次
+	LastSentAt     time.Time // 最近一次成功主动发送；零值 = 没发过
+	// LastProactiveAt 是最近一次主动触达（成功发送或失败说明）；零值回退
+	// LastSentAt。用于判断用户是否已经回复（失败说明之后回复也要能清退避），
+	// 以及最小间隔的起算点（失败说明同样是给用户看的消息）。
+	LastProactiveAt time.Time
+	SentToday       int  // 当日已发主动消息数（sent 口径）
+	GateCallsToday  int  // 当日 gate 调用数
+	ChatActive      bool // 该 chat 有在跑或排队的轮次
 }
 
 // 硬过滤原因常量（写日志/测试断言用）。
@@ -188,20 +192,28 @@ func Check(in CheckInput) (ok bool, reason string) {
 	case in.SentToday >= lim.MaxPerDay:
 		return false, ReasonDailyCap
 	}
+	// 主动触达 = 成功发送或失败说明（后者也是用户可见消息）；没有触达记录
+	// 时回退到 LastSentAt，保持既有调用方语义。
+	touch := in.LastProactiveAt
+	if touch.IsZero() {
+		touch = in.LastSentAt
+	}
 	backoff := in.Settings.Backoff
-	// 用户在上一条主动消息之后说过话 = 已回复，连续未回复计数归零。
-	if !in.LastSentAt.IsZero() && !in.LastRealUserAt.IsZero() && in.LastRealUserAt.After(in.LastSentAt) {
+	// 用户在上一条主动触达之后说过话 = 已回复，连续未回复计数归零。
+	// 用 touch 而非 LastSentAt：只发生过失败说明（LastSentAt 为空）时也要
+	// 能靠用户回复解除 ReasonBackoff，不能永久卡住。
+	if !touch.IsZero() && !in.LastRealUserAt.IsZero() && in.LastRealUserAt.After(touch) {
 		backoff = 0
 	}
 	if backoff >= lim.BackoffPause {
 		return false, ReasonBackoff
 	}
-	if !in.LastSentAt.IsZero() {
+	if !touch.IsZero() {
 		gap := lim.MinGap
 		if backoff >= 1 {
 			gap *= 2 // 连续 1 次未回复 → 下次间隔翻倍
 		}
-		if in.Now.Sub(in.LastSentAt) < gap {
+		if in.Now.Sub(touch) < gap {
 			return false, ReasonMinGap
 		}
 	}

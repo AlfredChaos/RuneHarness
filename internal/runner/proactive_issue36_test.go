@@ -83,6 +83,12 @@ func (l *runnerChatLLM) historyAt(i int) []agent.Message {
 	return slices.Clone(l.histories[i])
 }
 
+func (l *runnerChatLLM) callCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls
+}
+
 // issue36TimeTool 是主动轮白名单内的只读工具桩。
 type issue36TimeTool struct{}
 
@@ -158,6 +164,40 @@ func outcomeOf(t *testing.T, evs []Event) (TurnOutcome, string) {
 	return TurnOutcome{}, ""
 }
 
+// submitAndCollect 订阅 live 事件流并提交一轮，等到槽位空闲且 LLM 调用数
+// 达到 wantCalls 后再等一小段静默窗口，返回收集到的全部事件。用于断言
+// 静默主动轮不产生任何事件（失败轮没有 turn_end 可等）。
+func submitAndCollect(t *testing.T, mgr *Manager, k ChatKey, in TurnInput, llm *runnerChatLLM, wantCalls int) []Event {
+	t.Helper()
+	ch, _, err := mgr.SubscribeLive(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Submit(context.Background(), k, in); err != nil {
+		t.Fatal(err)
+	}
+	var evs []Event
+	deadline := time.Now().Add(3 * time.Second)
+	for llm.callCount() < wantCalls || mgr.ActiveChat(k.TenantID, k.Channel, k.ChatID) {
+		select {
+		case ev := <-ch:
+			evs = append(evs, ev)
+		case <-time.After(5 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("turn did not settle: calls=%d active=%v", llm.callCount(), mgr.ActiveChat(k.TenantID, k.Channel, k.ChatID))
+		}
+	}
+	for {
+		select {
+		case ev := <-ch:
+			evs = append(evs, ev)
+		case <-time.After(40 * time.Millisecond):
+			return evs
+		}
+	}
+}
+
 // 成功的主动轮：调用期间不流式（回调 nil），落库成功后只交付一条最终 delta
 // （正文、无 thinking）；thinking 不落库，历史保留给下一条用户轮。
 func TestProactiveSuccessDeliversOneFinalDeltaAndKeepsHistory(t *testing.T) {
@@ -190,6 +230,17 @@ func TestProactiveSuccessDeliversOneFinalDeltaAndKeepsHistory(t *testing.T) {
 	k := key()
 	const wakePrompt = `<proactive_wake intent_id="x">主动搭话</proactive_wake>`
 	evs := runTurnEvents(t, mgr, k, TurnInput{Prompt: wakePrompt, Hidden: true, Proactive: true})
+
+	// 成功时按原序 flush 缓冲：turn_start → tool_call → tool_result → 最终
+	// delta → turn_end(completed)。
+	var names []string
+	for _, ev := range evs {
+		names = append(names, ev.Event)
+	}
+	wantNames := []string{EvTurnStart, EvToolCall, EvToolResult, EvDelta, EvTurnEnd}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("successful proactive event sequence = %v, want %v", names, wantNames)
+	}
 
 	// 成功前无任何流式 delta：只交付一条正文（无 thinking、无 preamble）。
 	got := deltasOf(evs)
@@ -285,22 +336,18 @@ func TestProactiveSilentTurnsRollbackDBAndMemory(t *testing.T) {
 			mgr := newIssue36Manager(t, llm, store)
 			k := key()
 			const wakePrompt = `<proactive_wake intent_id="x">主动搭话</proactive_wake>`
-			evs := runTurnEvents(t, mgr, k, TurnInput{Prompt: wakePrompt, Hidden: true, Proactive: true})
-
-			for _, ev := range evs {
-				if ev.Event == EvDelta {
-					t.Fatalf("silent proactive turn emitted delta: %s", ev.Data)
-				}
-				if tc.probe != "" && strings.Contains(string(ev.Data), tc.probe) {
-					t.Fatalf("provider raw error leaked to event %s: %s", ev.Event, ev.Data)
-				}
+			evs := submitAndCollect(t, mgr, k, TurnInput{Prompt: wakePrompt, Hidden: true, Proactive: true}, llm, 1)
+			// 失败/空输出/取消/畸形响应：零事件（无 delta/thinking、无 tool 事件、
+			// 无 turn_start、无会触发 APP error toast 的 turn_end）。
+			if len(evs) != 0 {
+				t.Fatalf("silent proactive turn emitted events: %+v", evs)
 			}
-			out, rawOutcome := outcomeOf(t, evs)
-			if out.Error != "" || out.ErrorCode != "" {
-				t.Fatalf("proactive silent turn must not expose error: %+v", out)
-			}
-			if tc.probe != "" && strings.Contains(rawOutcome, tc.probe) {
-				t.Fatalf("provider detail leaked into turn_end: %s", rawOutcome)
+			if tc.probe != "" {
+				for _, ev := range evs {
+					if strings.Contains(string(ev.Data), tc.probe) {
+						t.Fatalf("provider raw error leaked to event %s: %s", ev.Event, ev.Data)
+					}
+				}
 			}
 			// 会话库回滚：隐藏 inject 行与残留 assistant 行都被删除。
 			if store.deleted == 0 {
@@ -370,5 +417,40 @@ func TestProviderErrorOutcomeAndHistoryRestore(t *testing.T) {
 	out2, _ := outcomeOf(t, evs2)
 	if out2.Error != "llm exploded" || out2.ErrorCode != "" {
 		t.Fatalf("non-provider error outcome changed: %+v", out2)
+	}
+}
+
+// 主动轮失败且中途调用过只读工具（preamble + tool + provider error）：
+// 事件序列为空——tool_call/tool_result 被缓冲后连同 turn_start/turn_end
+// 一起丢弃，APP 端零可见事件；库中只留服务端控制行，无残留消息行。
+func TestProactiveFailedTurnWithToolEmitsNoEvents(t *testing.T) {
+	store := &rollbackStore{fakeStore: newFakeStore()}
+	llm := &runnerChatLLM{steps: []runnerChatStep{
+		{
+			partials: []agent.Partial{{Thinking: "先看看", Content: "让我先看看。"}},
+			resp: agent.Response{
+				Message: agent.Message{Role: agent.RoleAssistant, Content: "让我先看看。",
+					ToolCalls: []agent.ToolCall{{ID: "c1", Name: "get_current_time",
+						Arguments: json.RawMessage(`{}`)}}},
+				FinishReason: agent.FinishReasonToolCalls,
+			},
+		},
+		{err: &agent.ProviderError{Err: errors.New("503 upstream secret-detail")}},
+	}}
+	mgr := newIssue36Manager(t, llm, store)
+	k := key()
+	const wakePrompt = `<proactive_wake intent_id="x">主动搭话</proactive_wake>`
+	evs := submitAndCollect(t, mgr, k, TurnInput{Prompt: wakePrompt, Hidden: true, Proactive: true}, llm, 2)
+	if len(evs) != 0 {
+		t.Fatalf("failed proactive turn with tool emitted events: %+v", evs)
+	}
+	for _, m := range store.rows("s1") {
+		if m.Kind == agent.KindTurnEnd {
+			continue // 服务端控制行可留（waitTurn/边界判断用），不广播
+		}
+		if m.Role == agent.RoleAssistant || m.Role == agent.RoleTool ||
+			strings.Contains(m.Content, "<proactive_wake") {
+			t.Fatalf("failed proactive turn left message row in store: %+v", m)
+		}
 	}
 }

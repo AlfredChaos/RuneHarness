@@ -464,27 +464,33 @@ func main() {
 		}
 		if wakeRun != nil {
 			cronRunCfg.WakeHandler = wakeRun.Handle
-			// 模型自建的 cron（origin=self）计入主动配额：成功送达后记一条
-			// sent 到 wake_log，后续 wake intent 的每日上限/最小间隔会把它算进去。
-			// 用户明确要求的提醒（默认 origin）不记。
-			cronRunCfg.OnDelivered = func(key runner.ChatKey, ev cron.Event) {
-				if err := wake.RecordCronDelivery(context.Background(), wakeStore,
-					key.TenantID, key.ChatID, ev.Task.ID, ev.Task.Origin); err != nil {
-					slog.Warn("wake: log self cron send failed", "task", ev.Task.ID, "err", err)
-				}
-			}
-			// 模型自建 cron 投递失败/空输出：失败说明是可见主动触达，推进
-			// 未回复退避（用户明确要求的提醒不占额度也不推进）。
-			cronRunCfg.OnDeliveryFailed = func(key runner.ChatKey, ev cron.Event) {
-				sid := ""
+			// 绑定到 session id：退避记账要对比"最后一次主动触达之后用户是否
+			// 真的说过话"，LastRealUserMessage 按会话查询。
+			sessionFor := func(key runner.ChatKey) string {
 				sctx := scope.WithScope(context.Background(), scope.Scope{
 					TenantID: key.TenantID, Workspace: wd,
 				})
 				if s, err := store.GetBinding(sctx, key.TenantID, key.Channel, key.ChatID); err == nil {
-					sid = s
+					return s
 				}
+				return ""
+			}
+			// 模型自建的 cron（origin=self）计入主动配额：成功送达后记一条
+			// sent 到 wake_log 并推进未回复退避（与 wake 发送同一套记账），
+			// 后续 wake intent 的每日上限/最小间隔会把它算进去。
+			// 用户明确要求的提醒（默认 origin）不记。
+			cronRunCfg.OnDelivered = func(key runner.ChatKey, ev cron.Event) {
+				if _, err := wake.RecordCronDelivery(context.Background(), wakeStore,
+					key.TenantID, key.ChatID, sessionFor(key), ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
+					slog.Warn("wake: log self cron send failed", "task", ev.Task.ID, "err", err)
+				}
+			}
+			// 模型自建 cron 投递失败/空输出：失败说明是可见主动触达，推进
+			// 未回复退避并记录为一次主动触达（用户明确要求的提醒不占额度也
+			// 不推进）。
+			cronRunCfg.OnDeliveryFailed = func(key runner.ChatKey, ev cron.Event) {
 				if _, err := wake.RecordCronFailure(context.Background(), wakeStore,
-					key.TenantID, key.ChatID, sid, ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
+					key.TenantID, key.ChatID, sessionFor(key), ev.Task.ID, ev.Task.Origin, time.Time{}); err != nil {
 					slog.Warn("wake: record self cron failure failed", "task", ev.Task.ID, "err", err)
 				}
 			}

@@ -185,10 +185,10 @@ func TestCronSourcedSentCountsTowardDailyCap(t *testing.T) {
 func TestRecordCronDeliveryQuotaBoundary(t *testing.T) {
 	rf := newRunnerFixture(t)
 	ctx := context.Background()
-	if err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, "task-user", ""); err != nil {
+	if _, err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, rf.sid, "task-user", "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, "task-user2", cron.OriginUser); err != nil {
+	if _, err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, rf.sid, "task-user2", cron.OriginUser, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	since := DayStart(time.Now(), "Asia/Shanghai")
@@ -196,7 +196,7 @@ func TestRecordCronDeliveryQuotaBoundary(t *testing.T) {
 	if err != nil || n != 0 || !last.IsZero() {
 		t.Fatalf("user-requested reminders must not count toward quota: n=%d last=%s err=%v", n, last, err)
 	}
-	if err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, "task-self", cron.OriginSelf); err != nil {
+	if _, err := RecordCronDelivery(ctx, rf.w, testTenant, testChat, rf.sid, "task-self", cron.OriginSelf, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	n, _, err = rf.w.SentSince(ctx, testTenant, testChat, since)

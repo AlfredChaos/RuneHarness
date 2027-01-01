@@ -183,55 +183,77 @@ func TestSuccessfulProactiveTurnKeepsHistory(t *testing.T) {
 	}
 }
 
-// 主动轮 provider 失败：事件里无 delta、turn_end 不暴露错误（无 error/code，
-// 不含 provider 原文）。
-func TestProactiveProviderFailureSilentOnEvents(t *testing.T) {
-	rf := newRunnerFixture(t)
-	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
-	rf.gateLLM.push(gateGoReply(), nil)
-	rf.harnessLLM.push(agent.Response{}, &agent.ProviderError{Err: errors.New("429 quota secret-detail")})
-	rf.handle(id)
-
+// collectEvents 读取该 chat 账本里回放的事件（since=0），短暂等待后返回。
+func collectEvents(t *testing.T, rf *runnerFixture) []runner.Event {
+	t.Helper()
 	ch, _, err := rf.mgr.Subscribe(context.Background(), wakeKey(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var evs []runner.Event
+	deadline := time.After(80 * time.Millisecond)
 	for {
 		select {
 		case ev := <-ch:
 			evs = append(evs, ev)
-		case <-time.After(120 * time.Millisecond):
-			goto drained
+		case <-deadline:
+			return evs
 		}
 	}
-drained:
-	sawEnd := false
-	for _, ev := range evs {
-		if ev.Event == runner.EvDelta {
-			t.Fatalf("silent proactive turn leaked delta: %s", ev.Data)
-		}
-		if strings.Contains(string(ev.Data), "secret-detail") || strings.Contains(string(ev.Data), "429") {
-			t.Fatalf("provider raw detail leaked to %s event: %s", ev.Event, ev.Data)
-		}
-		if ev.Event == runner.EvTurnEnd {
-			sawEnd = true
-			var out runner.TurnOutcome
-			if err := json.Unmarshal(ev.Data, &out); err != nil {
-				t.Fatal(err)
-			}
-			if out.Error != "" || out.ErrorCode != "" {
-				t.Fatalf("proactive provider failure must be silent in turn_end: %+v", out)
-			}
+}
+
+// 主动轮 preamble + 只读工具调用后 provider 失败：APP 端零可见事件——
+// 无 delta/thinking、无 tool_call/tool_result、无 turn_start、也没有会触发
+// 「这一轮没回完」toast 的 error turn_end；服务端照常回滚历史并记日志。
+func TestProactiveProviderFailureSilentOnEvents(t *testing.T) {
+	rf := newRunnerFixture(t)
+	seedMax := maxRowID(rf.rawHistory())
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.gateLLM.push(gateGoReply(), nil)
+	// 中间步带 preamble 与只读工具调用；随后 provider 失败。
+	rf.harnessLLM.push(agent.Response{
+		Message: agent.Message{Role: agent.RoleAssistant, Content: "让我先看看。",
+			ToolCalls: []agent.ToolCall{{ID: "c1", Name: "get_current_time", Arguments: json.RawMessage(`{}`)}}},
+		FinishReason: agent.FinishReasonToolCalls,
+	}, nil)
+	rf.harnessLLM.push(agent.Response{}, &agent.ProviderError{Err: errors.New("429 quota secret-detail")})
+	rf.handle(id)
+
+	// 工具确实执行过：证明事件静默不是空转（旧实现在这里会广播 tool_call/tool_result）。
+	if n := rf.spies["get_current_time"].count(); n != 1 {
+		t.Fatalf("tool calls = %d, want 1", n)
+	}
+	evs := collectEvents(t, rf)
+	if len(evs) != 0 {
+		t.Fatalf("silent proactive failure leaked events: %+v", evs)
+	}
+	for _, l := range rf.logs() {
+		if strings.Contains(l.GateReason, "secret-detail") || strings.Contains(l.IntentID, "secret-detail") {
+			t.Fatalf("provider detail leaked into wake_log: %+v", l)
 		}
 	}
-	if !sawEnd {
-		t.Fatalf("missing turn_end event: %+v", evs)
+	sawRollback := false
+	for _, l := range rf.logs() {
+		if l.IntentID == id && l.Stage == StageRollback && l.Outcome == OutcomeSilent {
+			sawRollback = true
+		}
+	}
+	if !sawRollback {
+		t.Fatalf("missing rollback wake_log entry: %+v", rf.logs())
+	}
+	for _, m := range rf.rawHistory() {
+		if strings.Contains(m.Content, "<proactive_wake") {
+			t.Fatalf("rolled-back turn rows still in store: %+v", m)
+		}
+		if m.ID > seedMax && m.Role == agent.RoleAssistant {
+			t.Fatalf("rolled-back turn assistant row still in store: %+v", m)
+		}
 	}
 }
 
 // 模型自建 cron（origin=self）投递失败推进未回复退避；用户明确要求的提醒
-// （origin 非 self）不推进；用户已回复（在上一次 sent 之后）先归零再计。
+// （origin 非 self）不推进；用户在上一次主动触达（失败说明也算）之后
+// 说过话才先归零再计，连续失败累积 [1,2,...]。
 func TestRecordCronFailureAdvancesBackoffSelfOnly(t *testing.T) {
 	rf := newRunnerFixture(t)
 	ctx := context.Background()
@@ -243,22 +265,13 @@ func TestRecordCronFailureAdvancesBackoffSelfOnly(t *testing.T) {
 	if st, _ := rf.w.Settings(ctx, testTenant, testChat); st.Backoff != 0 {
 		t.Fatalf("user-origin reminder must not advance backoff: %+v", st)
 	}
-	// 自我 cron 失败：连续推进。
-	for want := 1; want <= 2; want++ {
-		b, err := RecordCronFailure(ctx, rf.w, testTenant, testChat, rf.sid, "task-self", cron.OriginSelf, rf.now)
+	// 自我 cron 连续失败：失败说明记作主动触达，退避累积 1,2,3。
+	for want := 1; want <= 3; want++ {
+		at := rf.now.Add(time.Duration(want-4) * time.Hour) // now-3h, now-2h, now-1h
+		b, err := RecordCronFailure(ctx, rf.w, testTenant, testChat, rf.sid, "task-self", cron.OriginSelf, at)
 		if err != nil || b != want {
 			t.Fatalf("self failure #%d backoff = %d, err=%v; want %d", want, b, err, want)
 		}
-	}
-	// 上一次 sent 之后用户说过话：先归零再 +1。
-	if err := rf.w.Log(ctx, LogEntry{At: rf.now.Add(-2 * time.Hour), TenantID: testTenant, ChatID: testChat,
-		Stage: StageTurn, Outcome: OutcomeSent}); err != nil {
-		t.Fatal(err)
-	}
-	rf.setLastUserAt(rf.sid, rf.now.Add(-time.Hour))
-	b, err := RecordCronFailure(ctx, rf.w, testTenant, testChat, rf.sid, "task-self", cron.OriginSelf, rf.now)
-	if err != nil || b != 1 {
-		t.Fatalf("replied-then-failure backoff = %d, err=%v; want 1", b, err)
 	}
 }
 

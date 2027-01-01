@@ -136,10 +136,14 @@ func (e *Evaluator) check(ctx context.Context, it Intent, now time.Time) (bool, 
 	if err != nil {
 		return false, "", err
 	}
+	lastTouch, err := e.store.LastProactiveTouch(ctx, it.TenantID, it.ChatID)
+	if err != nil {
+		return false, "", err
+	}
 	active := e.active != nil && e.active(it.TenantID, it.ChatID)
 	ok, reason := Check(CheckInput{
 		Now: now, Intent: it, Settings: settings, Limits: e.limits,
-		LastRealUserAt: lastUser, LastSentAt: lastSent,
+		LastRealUserAt: lastUser, LastSentAt: lastSent, LastProactiveAt: lastTouch,
 		SentToday: sentToday, GateCallsToday: gateCalls, ChatActive: active,
 	})
 	return ok, reason, nil

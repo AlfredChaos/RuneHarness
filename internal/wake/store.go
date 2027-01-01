@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"runeharness/internal/agent"
+
 	_ "modernc.org/sqlite" // 纯 Go 驱动，database/sql 名为 "sqlite"
 )
 
@@ -102,6 +104,9 @@ const (
 	OutcomeSkipped  = "skipped"
 	OutcomeSent     = "sent"
 	OutcomeSilent   = "silent"
+	// OutcomeFailureNotice 是模型自建 cron 投递失败后补发的可见失败说明：
+	// 它是一次主动触达（计入未回复退避与回复判定），但不占每日 sent 配额。
+	OutcomeFailureNotice = "failure_notice"
 )
 
 // Store 是 wake 数据的持久化入口（sessions.db 同库新表）。
@@ -569,6 +574,25 @@ func (s *Store) gateCallsSince(ctx context.Context, tenant, chatID string, since
 	return n, err
 }
 
+// LastProactiveTouch 返回该 chat 最近一次主动触达的时刻：成功主动发送
+// （wake 发送 / 模型自建 cron 送达，outcome='sent'）或失败说明
+// （outcome='failure_notice'）都算。用于两处：
+//   - 发送/失败记账时判断"用户是否在上一次主动触达之后回复过"；
+//   - Check 在 LastSentAt 为空（只发生过失败说明、从未成功发送）时仍能
+//     识别用户回复并清除退避，不把 wake 永久卡在 ReasonBackoff。
+func (s *Store) LastProactiveTouch(ctx context.Context, tenant, chatID string) (time.Time, error) {
+	var at int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(at), 0) FROM wake_log
+		WHERE tenant_id = ? AND chat_id = ? AND outcome IN (?, ?)`,
+		tenant, chatID, OutcomeSent, OutcomeFailureNotice).Scan(&at); err != nil {
+		return time.Time{}, err
+	}
+	if at == 0 {
+		return time.Time{}, nil
+	}
+	return time.UnixMilli(at), nil
+}
+
 // LastRealUserMessage 返回该会话最近一条真实用户消息（role=user 且
 // kind='msg'）的时刻；没有则返回零值。注入行（inject）与主动轮自身
 // 都不算——活跃对话保护的判定只看真实用户消息。
@@ -593,30 +617,147 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 //
 // 判定看"本轮发起行"而不是"最新 user 行"：PreChat 注入（todo nag、压缩
 // 提醒）会在真实用户消息之后、甚至在某一轮工具调用之后落成 role=user,
-// kind='inject' 行，看最新 user 行会把真实用户轮误拒。轮次边界有两种：
-//   - turn_end 控制行（runner slot 每轮收尾写入）；
-//   - 最终 assistant 行（role='assistant' 且无 tool_calls）——工具的中间步
-//     assistant 行带 tool_calls，不是边界。
+// kind='inject' 行，看最新 user 行会把真实用户轮误拒。同时，轮次可能中途
+// 崩溃（没有 turn_end 也没有最终 assistant 行，留下一个未收尾的发起行），
+// 下个轮次的发起行必须仍然被认出来，不能退回到更早的已完成轮次。
 //
-// 取最近边界的 id（两者取最大），其后最早出现的 user 行（msg/inject）就是
-// 本轮发起消息：它是 'msg' 才是真实用户轮，是 'inject' 则是 cron/主动轮/
-// 后台任务触发的轮次。只看 turn_end 在缺 turn_end 的会话（历史数据、崩溃
-// 残留）里会把扫描起点退到会话开头，误选旧轮发起人；加上最终 assistant
-// 边界后，即使没有任何 turn_end 也能准确落到当前轮。
+// 算法（从最新 user 行往回判断）：
+//  1. 最新 user 行是 'msg' → 它就是本轮发起行（真实用户轮）。
+//  2. 最新 user 行是 'inject'：看它前面最近一条非 control 行 P。
+//     - P 是 turn_end / 最终 assistant（无 tool_calls）→ 注入行是新轮发起行；
+//     - P 是带 tool_calls 的 assistant 行（或工具结果行且本轮确有工具调用
+//     步）→ PreChat 注入，本轮发起行是本轮边界之后最早出现的 user 行；
+//     - P 是另一个 user 行（msg/inject）→ 连续 user 行。若这一串 user 行的
+//     最早一行是"干净起轮"（会话首行或紧跟 turn_end），后续 inject 是
+//     PreChat 注入，发起行取最早那行；否则最早那行是崩溃残留，最新的
+//     inject 才是新轮发起行（显式修正缺失 turn_end 的崩溃残留）。
 func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, string, error) {
 	if sessionID == "" {
 		return 0, "", errors.New("wake: no session in context")
 	}
+	var uid int64
+	var ukind string
+	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
+		WHERE session_id = ? AND role = 'user' AND kind IN ('msg', 'inject')
+		ORDER BY id DESC LIMIT 1`, sessionID).Scan(&uid, &ukind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", errors.New("wake: no user message in current turn")
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	if ukind == "msg" {
+		return uid, ukind, nil
+	}
+	p, ok, err := s.prevTurnRow(ctx, sessionID, uid)
+	if err != nil {
+		return 0, "", err
+	}
+	if !ok || p.kind == string(agent.KindTurnEnd) {
+		return uid, ukind, nil
+	}
+	if p.role == "user" {
+		// 连续 user 行：找这一串里最早的一行与它之前的一行。
+		first := p
+		for {
+			q, qok, qerr := s.prevTurnRow(ctx, sessionID, first.id)
+			if qerr != nil {
+				return 0, "", qerr
+			}
+			if qok && q.role == "user" {
+				first = q
+				continue
+			}
+			if !qok || q.kind == string(agent.KindTurnEnd) {
+				// 干净起轮的 user 行 + PreChat 注入：发起行是最早那行。
+				return first.id, first.kind, nil
+			}
+			// 崩溃残留：最早那行前面是上一轮 assistant/tool 而没有 turn_end，
+			// 最新的 inject 属于新轮。
+			return uid, ukind, nil
+		}
+	}
+	if p.role == "assistant" {
+		if !p.hasToolCalls {
+			// 上一轮已产出最终 assistant 回复：inject 是新轮发起行。
+			return uid, ukind, nil
+		}
+		// 工具调用中间步之后的 PreChat 注入：发起行是本轮边界后最早的 user 行。
+		id, kind, err := s.firstUserAfterBoundary(ctx, sessionID)
+		if err != nil {
+			return 0, "", err
+		}
+		return id, kind, nil
+	}
+	if p.role == "tool" {
+		// 工具结果之后的 PreChat 注入只在本轮确实有带 tool_calls 的 assistant
+		// 步时成立；孤立工具行是崩溃残留，inject 是新轮发起行。
+		hasStep, err := s.hasToolStepSinceBoundary(ctx, sessionID, uid)
+		if err != nil {
+			return 0, "", err
+		}
+		if hasStep {
+			id, kind, err := s.firstUserAfterBoundary(ctx, sessionID)
+			if err != nil {
+				return 0, "", err
+			}
+			return id, kind, nil
+		}
+		return uid, ukind, nil
+	}
+	return uid, ukind, nil
+}
+
+// turnRow 是 SourceMessage 扫描用的消息行摘要。
+type turnRow struct {
+	id           int64
+	role         string
+	kind         string
+	hasToolCalls bool
+}
+
+// prevTurnRow 返回 beforeID 之前最近一条与轮次结构相关的行：user 的
+// msg/inject 行、assistant 行、tool 行或 turn_end 控制行。其它控制行
+// （compact_boundary / view_clear / fork）与摘要行不参与轮次边界判断。
+func (s *Store) prevTurnRow(ctx context.Context, sessionID string, beforeID int64) (turnRow, bool, error) {
+	var r turnRow
+	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(role, ''), COALESCE(kind, ''),
+			tool_calls != ''
+		FROM messages
+		WHERE session_id = ? AND id < ?
+		  AND (kind = 'turn_end'
+		       OR role = 'assistant'
+		       OR role = 'tool'
+		       OR (role = 'user' AND kind IN ('msg', 'inject')))
+		ORDER BY id DESC LIMIT 1`, sessionID, beforeID).Scan(&r.id, &r.role, &r.kind, &r.hasToolCalls)
+	if errors.Is(err, sql.ErrNoRows) {
+		return turnRow{}, false, nil
+	}
+	if err != nil {
+		return turnRow{}, false, err
+	}
+	return r, true, nil
+}
+
+// turnBoundaryID 返回会话里最近一个轮次边界（turn_end 或最终 assistant 行）。
+func (s *Store) turnBoundaryID(ctx context.Context, sessionID string) (int64, error) {
 	var boundary int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM messages
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM messages
 		WHERE session_id = ?
 		  AND (kind = 'turn_end' OR (role = 'assistant' AND tool_calls = ''))`,
-		sessionID).Scan(&boundary); err != nil {
+		sessionID).Scan(&boundary)
+	return boundary, err
+}
+
+// firstUserAfterBoundary 返回最近边界之后最早出现的 user 行（msg/inject）。
+func (s *Store) firstUserAfterBoundary(ctx context.Context, sessionID string) (int64, string, error) {
+	boundary, err := s.turnBoundaryID(ctx, sessionID)
+	if err != nil {
 		return 0, "", err
 	}
 	var id int64
 	var kind string
-	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
+	err = s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
 		WHERE session_id = ? AND id > ? AND role = 'user' AND kind IN ('msg', 'inject')
 		ORDER BY id ASC LIMIT 1`, sessionID, boundary).Scan(&id, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -626,6 +767,25 @@ func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, str
 		return 0, "", err
 	}
 	return id, kind, nil
+}
+
+// hasToolStepSinceBoundary 报告最近边界之后、beforeID 之前是否存在带
+// tool_calls 的 assistant 中间步（判断 tool 行后的 inject 是 PreChat 还是
+// 崩溃残留）。
+func (s *Store) hasToolStepSinceBoundary(ctx context.Context, sessionID string, beforeID int64) (bool, error) {
+	boundary, err := s.turnBoundaryID(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	var n int
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages
+		WHERE session_id = ? AND id > ? AND id < ?
+		  AND role = 'assistant' AND tool_calls != ''`,
+		sessionID, boundary, beforeID).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // newIntentID 生成 8 位十六进制意图 id（与 cron 任务 id 同形态）。

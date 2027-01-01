@@ -45,6 +45,12 @@ type slot struct {
 	// 设好 cancel 时收到撤销"：runTurn 会立刻取消自己，不留撤销窗口。
 	proactiveCancelPending bool
 	lastActive             time.Time // 最近一次轮次结束时刻；空闲压缩的静默锚点
+	// 主动轮事件缓冲：成功前不广播任何事件（turn_start / tool_call /
+	// tool_result / delta / turn_end），成功后按序整体 flush，失败/空输出/
+	// 取消/畸形响应整段丢弃——APP 端完全静默，不出现 thinking、工具行或
+	// 「这一轮没回完」toast。服务端日志与 DB 控制行照常落。
+	evBuffering bool
+	evBuf       []Event
 
 	// 空闲压缩（plan §1.5）：idleRunning 期间用户消息到达即取消，
 	// 与 Interrupt 同路径——压缩不是轮次，不占 busy/queue。
@@ -183,6 +189,10 @@ func (s *slot) runTurn(in TurnInput) {
 	s.curProactive = in.Proactive
 	cancelNow := in.Proactive && s.proactiveCancelPending
 	s.proactiveCancelPending = false
+	if in.Proactive {
+		s.evBuffering = true
+		s.evBuf = nil
+	}
 	// 轮前快照：主动轮失败/空输出/取消要回滚到隐藏 inject 行写入之前
 	// （连该行一起），绝不能把失败轮的 next（nil）写回槽位历史。
 	beforeTurn := slices.Clone(s.history)
@@ -217,6 +227,9 @@ func (s *slot) runTurn(in TurnInput) {
 	if err != nil {
 		cancel()
 		s.finishTurn(turnID, seq, started, "error", err, in.Proactive)
+		if in.Proactive {
+			s.finishProactiveEvents(false)
+		}
 		return
 	}
 	s.mu.Lock()
@@ -227,8 +240,9 @@ func (s *slot) runTurn(in TurnInput) {
 	s.mu.Unlock()
 
 	next, err := s.runner(turnCtx, baseHistory)
+	proactiveOK := false
 	if in.Proactive {
-		s.commitProactive(turnID, sessCtx, userID, beforeTurn, baseHistory, next, err)
+		proactiveOK = s.commitProactive(turnID, sessCtx, userID, beforeTurn, baseHistory, next, err)
 	} else {
 		s.commitUserTurn(baseHistory, next, err)
 	}
@@ -245,6 +259,11 @@ func (s *slot) runTurn(in TurnInput) {
 	}
 	cancel()
 	s.finishTurn(turnID, seq, started, status, err, in.Proactive)
+	if in.Proactive {
+		// 只有成功产出可见正文的主动轮才把缓冲的事件送达订阅者；失败/空
+		// 输出/取消/畸形响应整段丢弃（turn_end 也不会广播，客户端无 toast）。
+		s.finishProactiveEvents(proactiveOK)
+	}
 }
 
 // hasVisibleAssistantSince 报告 next 自 start 之后是否追加了可见 assistant
@@ -264,15 +283,16 @@ func hasVisibleAssistantSince(next []agent.Message, start int) bool {
 }
 
 // commitProactive 落地主动轮结果：只有产出可见 assistant 正文的成功轮才
-// 采用 next（历史留给后续用户轮带入）；失败/空输出/取消/畸形一律回滚——
-// 槽位历史恢复到轮前（不含隐藏 inject 行），会话库里本轮写入的行（inject +
-// 残留 assistant/tool）整段删除并留日志。wake 侧据此记 wake_log 事件。
-func (s *slot) commitProactive(turnID string, sessCtx context.Context, userID int64, beforeTurn, afterUser, next []agent.Message, err error) {
+// 采用 next（历史留给后续用户轮带入）并返回 true；失败/空输出/取消/畸形
+// 一律回滚——槽位历史恢复到轮前（不含隐藏 inject 行），会话库里本轮写入
+// 的行（inject + 残留 assistant/tool）整段删除并留日志，返回 false（事件
+// 缓冲随之丢弃，客户端完全静默）。wake 侧据此记 wake_log 事件。
+func (s *slot) commitProactive(turnID string, sessCtx context.Context, userID int64, beforeTurn, afterUser, next []agent.Message, err error) bool {
 	if err == nil && hasVisibleAssistantSince(next, len(afterUser)) {
 		s.mu.Lock()
 		s.history = next
 		s.mu.Unlock()
-		return
+		return true
 	}
 	s.mu.Lock()
 	s.history = beforeTurn
@@ -289,6 +309,24 @@ func (s *slot) commitProactive(turnID string, sessCtx context.Context, userID in
 	}
 	slog.Info("runner: proactive turn rolled back", "session", s.sessionID,
 		"turn", turnID, "rows_deleted", deleted, "err", err)
+	return false
+}
+
+// finishProactiveEvents 结束主动轮事件缓冲：flush=true（成功）按原序送入
+// 账本广播，false（失败/空输出/取消/畸形）整段丢弃。持槽锁 flush 保证
+// 缓冲事件先于后续任何事件进入账本。
+func (s *slot) finishProactiveEvents(flush bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	buf := s.evBuf
+	s.evBuf = nil
+	s.evBuffering = false
+	if !flush {
+		return
+	}
+	for _, ev := range buf {
+		s.ledger.Append(ev)
+	}
 }
 
 // commitUserTurn 落地普通轮结果：成功采用 next；中断与 MaxSteps 保留部分
@@ -385,7 +423,8 @@ func sessionControlRow(kind agent.Kind, v any) (agent.Message, error) {
 	return agent.Message{Kind: kind, Content: string(b)}, nil
 }
 
-// emit 是槽位唯一的发射点；补 chat_id/turn_id 后进账本。
+// emit 是槽位唯一的发射点；补 chat_id/turn_id 后进账本。主动轮缓冲期间
+// 事件只进 evBuf（成功才 flush，失败丢弃），不写入账本也不通知订阅者。
 func (s *slot) emit(ev Event) {
 	if ev.ChatID == "" {
 		ev.ChatID = s.key.ChatID
@@ -397,8 +436,13 @@ func (s *slot) emit(ev Event) {
 	if ev.TurnSeq == 0 && ev.TurnID != "" {
 		ev.TurnSeq = s.turnSeq
 	}
-	s.mu.Unlock()
 	ev.At = time.Now().UnixMilli()
+	if s.evBuffering {
+		s.evBuf = append(s.evBuf, ev)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	s.ledger.Append(ev)
 }
 

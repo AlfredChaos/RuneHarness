@@ -18,24 +18,63 @@ import (
 // StageDelivery 是投递前复查阶段的日志 stage 值。
 const StageDelivery = "delivery"
 
-// RecordCronDelivery 把一次定时任务的送达记入主动配额账本（CronRunner 的
-// OnDelivered 回调）：只有模型自建（origin=self）的 cron 计入 sent 配额，
-// 用户明确要求的提醒（默认 origin）不占主动额度。
-func RecordCronDelivery(ctx context.Context, s *Store, tenantID, chatID, taskID, origin string) error {
-	if origin != cron.OriginSelf {
-		return nil
+// recordProactiveSend 是成功主动送达（wake 发送 / 模型自建 cron 送达）的
+// 统一记账：用户在上一次主动触达（发送或失败说明）之后说过话 → 先归零再
+// 计本次未回复（backoff=1）；否则连续未回复计数 +1。退避值随后被 Check
+// 用于暂停阈值与最小间隔翻倍。
+func recordProactiveSend(ctx context.Context, s *Store, tenantID, chatID, sessionID string) (int, error) {
+	st, err := s.Settings(ctx, tenantID, chatID)
+	if err != nil {
+		return 0, err
 	}
-	return s.Log(ctx, LogEntry{
-		At: time.Now(), TenantID: tenantID, ChatID: chatID, IntentID: taskID,
-		Source: "cron", Stage: StageCron, Outcome: OutcomeSent,
-	})
+	lastTouch, err := s.LastProactiveTouch(ctx, tenantID, chatID)
+	if err != nil {
+		return 0, err
+	}
+	lastUser, err := s.LastRealUserMessage(ctx, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	replied := !lastTouch.IsZero() && !lastUser.IsZero() && lastUser.After(lastTouch)
+	if replied && st.Backoff != 0 {
+		if err := s.ResetBackoff(ctx, tenantID, chatID); err != nil {
+			return 0, err
+		}
+	}
+	return s.AdjustBackoff(ctx, tenantID, chatID, 1)
+}
+
+// RecordCronDelivery 把一次定时任务的送达记入主动配额账本（CronRunner 的
+// OnDelivered 回调）：只有模型自建（origin=self）的 cron 计入 sent 配额并
+// 参与统一退避记账；用户明确要求的提醒（默认 origin）不占主动额度。
+// 返回新的退避值（非 self 返回 0）。
+func RecordCronDelivery(ctx context.Context, s *Store, tenantID, chatID, sessionID, taskID, origin string, now time.Time) (int, error) {
+	if origin != cron.OriginSelf {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	b, err := recordProactiveSend(ctx, s, tenantID, chatID, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.Log(ctx, LogEntry{
+		At: now, TenantID: tenantID, ChatID: chatID, IntentID: taskID,
+		Source: "cron", Stage: StageCron, Outcome: OutcomeSent, Backoff: b,
+	}); err != nil {
+		return b, err
+	}
+	return b, nil
 }
 
 // RecordCronFailure 处理模型自建（origin=self）cron 的投递失败/空输出
-// （CronRunner 的 OnDeliveryFailed 回调）：推进连续未回复退避计数。失败时
-// CronRunner 会补一条可见失败说明，这仍是一次主动触达——不推进退避会让
-// 失败轮反复重试、绕过退避暂停。用户明确要求的提醒（origin 非 self）不
-// 占主动额度，也不推进退避。返回新的退避值。
+// （CronRunner 的 OnDeliveryFailed 回调）：推进连续未回复退避计数，并把
+// 这次失败说明记录为一次主动触达（wake_log outcome=failure_notice），这样
+// 连续失败会累积 [1,2,3] 而不是被"用户上次回复"反复归零，下一轮发送/失败
+// 也能以它为基准判断用户是否已回复。失败说明不占每日 sent 配额。
+// 用户明确要求的提醒（origin 非 self）不占主动额度，也不推进退避。
+// 返回新的退避值。
 func RecordCronFailure(ctx context.Context, s *Store, tenantID, chatID, sessionID, taskID, origin string, now time.Time) (int, error) {
 	if origin != cron.OriginSelf {
 		return 0, nil
@@ -47,8 +86,7 @@ func RecordCronFailure(ctx context.Context, s *Store, tenantID, chatID, sessionI
 	if err != nil {
 		return 0, err
 	}
-	// 用户在上一条主动消息之后说过话 = 已回复：先归零再计本次未回复。
-	_, lastSent, err := s.SentSince(ctx, tenantID, chatID, time.UnixMilli(0))
+	lastTouch, err := s.LastProactiveTouch(ctx, tenantID, chatID)
 	if err != nil {
 		return 0, err
 	}
@@ -56,10 +94,10 @@ func RecordCronFailure(ctx context.Context, s *Store, tenantID, chatID, sessionI
 	if err != nil {
 		return 0, err
 	}
-	// 只有确实存在上一条主动消息、且用户在其后说过话，才算已回复需归零；
-	// 没有 sent 记录时不能把连续失败攒起来的退避清零（否则退避永远到不了
-	// 暂停阈值）。
-	replied := !lastSent.IsZero() && !lastUser.IsZero() && lastUser.After(lastSent)
+	// 用户在上一次主动触达（成功发送或失败说明）之后说过话 = 已回复：
+	// 先归零再计本次未回复。只看 LastSent 会把"上次发送后回复、随后连续
+	// 失败"每次都重置为 1，永远到不了 BackoffPause。
+	replied := !lastTouch.IsZero() && !lastUser.IsZero() && lastUser.After(lastTouch)
 	if replied && st.Backoff != 0 {
 		if err := s.ResetBackoff(ctx, tenantID, chatID); err != nil {
 			return 0, err
@@ -68,6 +106,12 @@ func RecordCronFailure(ctx context.Context, s *Store, tenantID, chatID, sessionI
 	b, err := s.AdjustBackoff(ctx, tenantID, chatID, 1)
 	if err != nil {
 		return 0, err
+	}
+	if err := s.Log(ctx, LogEntry{
+		At: now, TenantID: tenantID, ChatID: chatID, IntentID: taskID,
+		Source: "cron", Stage: StageCron, Outcome: OutcomeFailureNotice, Backoff: b,
+	}); err != nil {
+		return b, err
 	}
 	slog.Info("wake: self cron delivery failed, backoff advanced",
 		"task", taskID, "chat", chatID, "backoff", b, "at", now.UTC().Format(time.RFC3339))
@@ -355,10 +399,14 @@ func (r *Runner) check(ctx context.Context, it Intent, now time.Time) (bool, str
 	if err != nil {
 		return false, "", err
 	}
+	lastTouch, err := r.store.LastProactiveTouch(ctx, it.TenantID, it.ChatID)
+	if err != nil {
+		return false, "", err
+	}
 	active := r.mgr != nil && r.mgr.ActiveChat(it.TenantID, r.cfg.Channel, it.ChatID)
 	ok, reason := Check(CheckInput{
 		Now: now, Intent: it, Settings: settings, Limits: r.limits,
-		LastRealUserAt: lastUser, LastSentAt: lastSent,
+		LastRealUserAt: lastUser, LastSentAt: lastSent, LastProactiveAt: lastTouch,
 		SentToday: sentToday, GateCallsToday: gateCalls, ChatActive: active,
 	})
 	return ok, reason, nil
@@ -400,29 +448,11 @@ func (r *Runner) backoffOf(ctx context.Context, it Intent) int {
 	return st.Backoff
 }
 
-// recordSend 在主动消息送达后推进"连续未回复"计数并返回新值：用户在上次
-// 主动消息之后说过话，说明上一轮未被冷落，先归零再计本次未回复。
-func (r *Runner) recordSend(ctx context.Context, it Intent, now time.Time) (int, error) {
-	settings, err := r.store.Settings(ctx, it.TenantID, it.ChatID)
-	if err != nil {
-		return 0, err
-	}
-	lim := r.limits.Resolve(settings)
-	_, lastSent, err := r.store.SentSince(ctx, it.TenantID, it.ChatID, DayStart(now, lim.TZ))
-	if err != nil {
-		return 0, err
-	}
-	lastUser, err := r.store.LastRealUserMessage(ctx, it.SessionID)
-	if err != nil {
-		return 0, err
-	}
-	replied := lastSent.IsZero() || (!lastUser.IsZero() && lastUser.After(lastSent))
-	if replied && settings.Backoff != 0 {
-		if err := r.store.ResetBackoff(ctx, it.TenantID, it.ChatID); err != nil {
-			return 0, err
-		}
-	}
-	return r.store.AdjustBackoff(ctx, it.TenantID, it.ChatID, 1)
+// recordSend 在主动消息送达后推进"连续未回复"计数并返回新值：与模型自建
+// cron 送达共用同一套记账（用户在上一次主动触达后说过话 → 归零再 +1，
+// 否则 +1）。
+func (r *Runner) recordSend(ctx context.Context, it Intent, _ time.Time) (int, error) {
+	return recordProactiveSend(ctx, r.store, it.TenantID, it.ChatID, it.SessionID)
 }
 
 // rules 返回 gate 用的规则摘要与记忆索引（同一份 Render 文本，gate 侧截断）。

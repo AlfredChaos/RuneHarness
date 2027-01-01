@@ -445,12 +445,20 @@ func newRunnerFixture(t *testing.T) *runnerFixture {
 			a := agent.New(rf.harnessLLM, reg, 8)
 			a.Rec = rf.sess
 			a.Requests = rf.sess
+			// 与 cmd/runebot 的装配一致：用 AgentHarness.New 接上
+			// OnPartial/OnToolCall/OnToolResult/OnInject → emit 回调，
+			// 否则事件静默类断言是空转（emit 永远收不到东西）。
+			ah := &runner.AgentHarness{Agent: a, Store: rf.sess}
+			tr, err := ah.New(slotCtx, emit, ask)
+			if err != nil {
+				return nil, err
+			}
 			return func(ctx context.Context, hist []agent.Message) ([]agent.Message, error) {
 				rf.runs.Add(1)
 				if agent.IsProactiveTurn(ctx) {
 					rf.proactiveRuns.Add(1)
 				}
-				return a.Run(ctx, hist)
+				return tr(ctx, hist)
 			}, nil
 		},
 	}
