@@ -15,7 +15,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 1
+const schemaVersion = 2
 
 // ErrNotFound 表示目标记忆不存在。
 var ErrNotFound = errors.New("memory: not found")
@@ -100,6 +100,15 @@ func (s *store) migrate() error {
 			if _, err := s.db.Exec(q); err != nil {
 				return err
 			}
+		}
+	}
+	if v < 2 {
+		// v2：memory_log 增来源消息 id（首次写入与每次 supersede 都记），
+		// 供复验 pass 取回原会话行。
+		if _, err := s.db.Exec(
+			`ALTER TABLE memory_log ADD COLUMN source_msg_id INTEGER NOT NULL DEFAULT 0`,
+		); err != nil {
+			return err
 		}
 	}
 	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
@@ -247,9 +256,11 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 	logIt := func(op Op, oldBody string) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO memory_log
-			 (tenant_id, space, name, op, old_body, new_body, reason, sess, created_at)
-			 VALUES (?,?,?,?,?,?,?,?,?)`,
-			t, sp, op.Name, op.Kind, oldBody, op.Body, op.Reason, sess, now)
+			 (tenant_id, space, name, op, old_body, new_body, reason, sess,
+			  source_msg_id, created_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			t, sp, op.Name, op.Kind, oldBody, op.Body, op.Reason, sess,
+			op.SourceMsgID, now)
 		return err
 	}
 	oldBody := func(name string) string {
@@ -309,7 +320,7 @@ func (s *store) History(ctx context.Context, name string) ([]Change, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, op, name, old_body, new_body, reason, sess, created_at
+		`SELECT id, op, name, old_body, new_body, reason, sess, source_msg_id, created_at
 		 FROM memory_log WHERE tenant_id=? AND space=? AND name=?
 		 ORDER BY id DESC`, t, sp, name)
 	if err != nil {
@@ -321,7 +332,7 @@ func (s *store) History(ctx context.Context, name string) ([]Change, error) {
 		var c Change
 		var at int64
 		if err := rows.Scan(&c.ID, &c.Op, &c.Name, &c.OldBody, &c.NewBody,
-			&c.Reason, &c.Sess, &at); err != nil {
+			&c.Reason, &c.Sess, &c.SourceMsgID, &at); err != nil {
 			return nil, err
 		}
 		c.At = time.Unix(at, 0)

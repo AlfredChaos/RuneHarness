@@ -45,27 +45,29 @@ type Header struct {
 
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。
 type Change struct {
-	ID      int64  // memory_log.id——revert 的精确定位锚点
-	Op      string // upsert | supersede | delete | merge-into | revert
-	Name    string
-	OldBody string
-	NewBody string
-	Reason  string
-	Sess    string
-	At      time.Time
+	ID          int64  // memory_log.id——revert 的精确定位锚点
+	Op          string // upsert | supersede | delete | merge-into | revert
+	Name        string
+	OldBody     string
+	NewBody     string
+	Reason      string
+	Sess        string
+	SourceMsgID int64 // memory_log.source_msg_id：dream 批次末行消息 id（0=无）
+	At          time.Time
 }
 
 // Op 是一次记忆写操作；dream 产出、工具产出，经校验后进 ApplyOps。
 type Op struct {
-	Kind     string   `json:"op"`   // upsert | supersede | delete | merge-into
-	Name     string   `json:"name"` // merge-into 时是来源名
-	Type     string   `json:"type"`
-	Descr    string   `json:"description"`
-	Body     string   `json:"body"`
-	Entities []string `json:"entities"`
-	Related  []string `json:"related"`
-	Target   string   `json:"target"` // merge-into 的目标名
-	Reason   string   `json:"reason"` // supersede/merge-into 必填
+	Kind        string   `json:"op"`   // upsert | supersede | delete | merge-into
+	Name        string   `json:"name"` // merge-into 时是来源名
+	Type        string   `json:"type"`
+	Descr       string   `json:"description"`
+	Body        string   `json:"body"`
+	Entities    []string `json:"entities"`
+	Related     []string `json:"related"`
+	Target      string   `json:"target"` // merge-into 的目标名
+	Reason      string   `json:"reason"` // supersede/merge-into 必填
+	SourceMsgID int64    `json:"-"`      // 来源消息 id；由 dream 批次注入，模型不可指定
 }
 
 // Stats 是一次 dream 的统计结果。
