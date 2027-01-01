@@ -16,13 +16,15 @@ import (
 // ── fakes ──
 
 // fakeLLM 按序返回预置的 assistant 文本；超出预置后返回空 content。
-// failAt 指定第 N 次调用返回错误（0=不失效）；lastSys 记录最近一次调用
-// 的 system 消息，供断言提取提示的内容（tombstone 清单等）。
+// failAt 指定第 N 次调用返回错误（0=不失效）；lastSys / lastUser 记录最近一次
+// 调用的 system / 最后一条消息，供断言提取、整理与 preflight 提示的内容。
 type fakeLLM struct {
-	replies []string
-	calls   int
-	failAt  int
-	lastSys string
+	replies  []string
+	calls    int
+	failAt   int
+	lastSys  string
+	lastUser string
+	userMsgs []string // 每次调用的最后一条消息（user），按调用顺序
 }
 
 func (f *fakeLLM) Chat(_ context.Context, hist []agent.Message, _ []tools.Spec,
@@ -30,6 +32,10 @@ func (f *fakeLLM) Chat(_ context.Context, hist []agent.Message, _ []tools.Spec,
 	f.calls++
 	if len(hist) > 0 {
 		f.lastSys = hist[0].Content
+	}
+	if len(hist) > 1 {
+		f.lastUser = hist[len(hist)-1].Content
+		f.userMsgs = append(f.userMsgs, f.lastUser)
 	}
 	if f.calls == f.failAt {
 		return agent.Response{}, errors.New("llm down")
@@ -257,18 +263,18 @@ func TestLock(t *testing.T) {
 func TestValidateOps(t *testing.T) {
 	m, ctx := newTestMem(t)
 	_ = m.store.ApplyOps(ctx, []Op{{
-		Kind: "upsert", Name: "old-belief", Type: "user", Descr: "d", Body: "likes apples",
+		Kind: "upsert", Name: "old-belief", Type: "project", Descr: "d", Body: "likes apples",
 	}}, "s1")
 
 	ops := m.validateOps(ctx, []Op{
 		{Kind: "upsert", Name: "x", Type: "bogus", Descr: "d", Body: "b"},                    // 类型不在辞典
 		{Kind: "supersede", Name: "ghost", Type: "user", Descr: "d", Body: "b", Reason: "r"}, // 目标不存在
-		{Kind: "supersede", Name: "old-belief", Type: "user", Descr: "d", Body: "b"},         // 缺 reason
-		{Kind: "supersede", Name: "old-belief", Type: "user", Descr: "d", Body: "b", Reason: "changed mind"},
+		{Kind: "supersede", Name: "old-belief", Type: "project", Descr: "d", Body: "b"},      // 缺 reason
+		{Kind: "supersede", Name: "old-belief", Type: "project", Descr: "d", Body: "b", Reason: "changed mind"},
 		{Kind: "upsert", Name: "cred", Type: "user", Descr: "d", Body: "api_key = abcdef123456"}, // 密钥
 		{Kind: "delete", Name: "nobody"},
 		{Kind: "wat", Name: "x"},
-	})
+	}, true)
 	if len(ops) != 1 || ops[0].Kind != "supersede" || ops[0].Name != "old-belief" {
 		t.Fatalf("validateOps kept %+v", ops)
 	}
@@ -341,9 +347,11 @@ func TestDreamEndToEnd(t *testing.T) {
 	if err != nil || r.SourceSess != "s1" {
 		t.Fatalf("row=%+v err=%v", r, err)
 	}
-	// 流水落库
+	// 流水落库（含来源消息 id：本批末行 id=2）
 	if hist, _ := m.store.History(ctx, "user-prefers-go"); len(hist) != 1 || hist[0].Sess != "s1" {
 		t.Fatalf("history=%+v", hist)
+	} else if hist[0].SourceMsgID != 2 {
+		t.Fatalf("history provenance msg id=%d, want 2", hist[0].SourceMsgID)
 	}
 	// 水位推进后无欠账
 	stats, _ = m.Dream(ctx, true)

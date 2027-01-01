@@ -604,13 +604,13 @@ func TestContentCaps(t *testing.T) {
 	}
 	// dream 路径同样拦
 	if ops := m.validateOps(ctx, []Op{{Kind: "upsert", Name: "x", Type: "user",
-		Descr: "d", Body: big}}); len(ops) != 0 {
+		Descr: "d", Body: big}}, true); len(ops) != 0 {
 		t.Fatal("oversized body must be rejected in dream ops too")
 	}
 	// descr 截断（不拒收）
 	long := strings.Repeat("d", maxDescrRunes+50)
 	ops := m.validateOps(ctx, []Op{{Kind: "upsert", Name: "x", Type: "user",
-		Descr: long, Body: "b"}})
+		Descr: long, Body: "b"}}, true)
 	if len(ops) != 1 || len([]rune(ops[0].Descr)) != maxDescrRunes {
 		t.Fatalf("descr should be truncated to %d runes", maxDescrRunes)
 	}
@@ -637,32 +637,51 @@ func TestUpsertShrinkGuard(t *testing.T) {
 	// 常驻 expression 条目缩水到 20%（仿 id 33/43 的整覆盖）→ 拒。
 	ops := m.validateOps(ctx, []Op{
 		{Kind: "upsert", Name: "reply-style", Type: "expression", Descr: "回复风格", Body: "说话温柔一点。"},
-	})
+	}, true)
 	if len(ops) != 0 {
 		t.Fatal("shrink upsert on AlwaysInject entry must be rejected")
 	}
 	// 正常增量（变长）→ 收。
 	ops = m.validateOps(ctx, []Op{
 		{Kind: "upsert", Name: "reply-style", Type: "expression", Descr: "回复风格", Body: oldBody + "\n2026-10-19 校准：多用语气词。"},
-	})
+	}, true)
 	if len(ops) != 1 {
 		t.Fatal("growing upsert must be accepted")
 	}
-	// 非常驻条目（persona 也带 AlwaysInject；换无该标记的类型验证）——
-	// bond 也是常驻，用 delete 验证守卫只管 upsert。
+	// AlwaysInject 的 delete 同样受收缩守卫保护（手动路径也不许删）。
 	ops = m.validateOps(ctx, []Op{
 		{Kind: "delete", Name: "reply-style", Reason: "用户要求忘掉"},
-	})
-	if len(ops) != 1 {
-		t.Fatal("delete is not bound by the shrink guard")
+	}, true)
+	if len(ops) != 0 {
+		t.Fatal("delete on AlwaysInject entry must be blocked by the shrink guard")
 	}
-	// supersede 是合法的整覆盖通道：reason 非空即可，不受守卫。
+	// AlwaysInject 的 supersede 也不许整覆盖缩水，即使带 reason。
 	ops = m.validateOps(ctx, []Op{
 		{Kind: "supersede", Name: "reply-style", Type: "expression", Descr: "回复风格",
 			Body: "说话温柔一点。", Reason: "用户要求重写整条规则"},
-	})
+	}, true)
+	if len(ops) != 0 {
+		t.Fatal("shrink supersede on AlwaysInject entry must be rejected")
+	}
+	// 首尾都保留的 supersede（不缩水）仍可走。
+	ops = m.validateOps(ctx, []Op{
+		{Kind: "supersede", Name: "reply-style", Type: "expression", Descr: "回复风格",
+			Body: oldBody + "\n旧值（2026-10-18）：不夹英文单词。", Reason: "记录旧值与日期"},
+	}, true)
 	if len(ops) != 1 {
-		t.Fatal("supersede with reason must bypass the guard")
+		t.Fatal("non-shrinking supersede must be accepted")
+	}
+	// 自动路径（allowDelete=false）对非常驻条目的 delete 也一律拒收。
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "temp-note", Type: "bond", Descr: "临时", Body: "一条事实。"},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	ops = m.validateOps(ctx, []Op{
+		{Kind: "delete", Name: "temp-note", Reason: "清理"},
+	}, false)
+	if len(ops) != 0 {
+		t.Fatal("automatic path must reject delete even for non-AlwaysInject entries")
 	}
 }
 
@@ -689,7 +708,7 @@ func TestDreamSystemCorrectionClauses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	sys, err := m.dreamSystem(ctxSub("bear", "app", ""))
+	sys, err := m.dreamSystem(ctxSub("bear", "app", ""), "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
