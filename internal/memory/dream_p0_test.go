@@ -170,8 +170,8 @@ func TestMigrateV1ToV2AddsProvenanceColumn(t *testing.T) {
 	}
 	defer st.Close()
 	var v int
-	if err := st.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 2 {
-		t.Fatalf("schema version=%d err=%v, want 2", v, err)
+	if err := st.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 3 {
+		t.Fatalf("schema version=%d err=%v, want 3", v, err)
 	}
 	hist, err := st.History(ctxFor("t1", "/ws/proj", "s1"), "legacy")
 	if err != nil || len(hist) != 1 || hist[0].SourceMsgID != 0 {

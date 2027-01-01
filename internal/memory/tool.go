@@ -21,11 +21,15 @@ const ToolName = "memory"
 // offset 分页（偏移按字计，避免切坏 UTF-8）。
 const readResultRunes = 4096
 
-// readOps / writeOps 是两种工具面的 op 白名单：bot 只注册只读面，
-// save/forget/revert 不暴露给聊天模型。
+// readOps / chatOps / writeOps 是三种工具面的 op 白名单：
+//   - readOps：纯只读面（read/list/about/history）
+//   - chatOps：聊天面，加 propose（服务端裁决，不直写库）与 forget（仅用户
+//     明确要求时软失效）；save/revert 不暴露给聊天模型
+//   - writeOps：CLI 等可信入口的读写面
 var (
 	readOps  = []string{"read", "list", "about", "history"}
-	writeOps = []string{"read", "list", "about", "history", "save", "forget", "revert"}
+	chatOps  = []string{"read", "list", "about", "history", "propose", "forget"}
+	writeOps = []string{"read", "list", "about", "history", "propose", "save", "forget", "revert"}
 )
 
 // memTool 是 memory 工具的 tools.Tool 适配：参数里永远没有路径/租户，
@@ -39,15 +43,29 @@ func (t memTool) writable() bool {
 	return slices.Contains(t.ops, "save")
 }
 
+func (t memTool) canPropose() bool {
+	return slices.Contains(t.ops, "propose")
+}
+
 func (t memTool) Spec() tools.Spec {
 	desc := "Read long-term memory. Ops: read (fetch body by name, at most 4,096 chars per call; " +
 		"page with offset when longer), list (index), about (memories about an entity), " +
 		"history (change log for one memory). On a read miss, trust the index and do not guess. " +
 		"Never store secrets, tokens or credentials."
+	if t.canPropose() {
+		desc = "Read long-term memory and propose new memories. Ops: read (fetch body by name, " +
+			"at most 4,096 chars per call; page with offset when longer), list (index), about " +
+			"(memories about an entity), history (change log for one memory), propose (submit a " +
+			"memory for server-side adjudication: add/update/supersede/reject/ask; follow the " +
+			"returned reply to the user in the same turn), forget (soft-invalidate a memory; only " +
+			"when the user explicitly asks to forget X). On a read miss, trust the index and do " +
+			"not guess. Never store secrets, tokens or credentials."
+	}
 	if t.writable() {
 		desc = "Read and write long-term memory. Ops: read (fetch body by name, at most 4,096 chars " +
 			"per call; page with offset when longer), list (index), about (memories about an entity), " +
-			"history (change log for one memory), save (store a memory), forget (delete a memory), " +
+			"history (change log for one memory), propose (submit a memory for server-side " +
+			"adjudication and receipt), save (store a memory), forget (soft-invalidate a memory), " +
 			"revert (undo a change). On a read miss, trust the index and do not guess. " +
 			"Never store secrets, tokens or credentials."
 	}
@@ -60,13 +78,18 @@ func (t memTool) Spec() tools.Spec {
 		"entity": map[string]any{"type": "string", "description": "for op=about: entity to aggregate"},
 		"offset": map[string]any{"type": "integer", "description": "for op=read: character offset for paging; default 0"},
 	}
-	if t.writable() {
+	if t.canPropose() || t.writable() {
 		props["type"] = map[string]any{"type": "string", "description": "memory type per the profile dictionary"}
 		props["description"] = map[string]any{"type": "string", "description": "one-line index entry; no sensitive values"}
 		props["body"] = map[string]any{"type": "string", "description": "markdown body"}
 		props["entities"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		props["related"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		props["reason"] = map[string]any{"type": "string", "description": "why the change is made"}
+	}
+	if t.canPropose() {
+		props["confirm"] = map[string]any{"type": "boolean", "description": "for op=propose: set true only after the user explicitly confirms a pending ask"}
+	}
+	if t.writable() {
 		props["log_id"] = map[string]any{"type": "integer", "description": "for op=revert: memory_log id to revert to; 0 = undo latest change"}
 	}
 	return tools.Spec{
@@ -92,6 +115,7 @@ type toolArgs struct {
 	Entity   string   `json:"entity"`
 	Offset   int      `json:"offset"`
 	LogID    int64    `json:"log_id"`
+	Confirm  bool     `json:"confirm"`
 }
 
 func (t memTool) Run(ctx context.Context, rawArgs json.RawMessage) (string, error) {
@@ -115,8 +139,14 @@ func (t memTool) Run(ctx context.Context, rawArgs json.RawMessage) (string, erro
 	switch in.Op {
 	case "save":
 		out, err = t.save(ctx, in)
+	case "propose":
+		var v Verdict
+		if v, err = t.propose(ctx, in); err == nil {
+			out = v.Render()
+			miss = v.Decision == DecisionReject
+		}
 	case "forget":
-		out, err = t.forget(ctx, in)
+		out, miss, err = t.forget(ctx, in)
 	case "list":
 		out, err = t.m.IndexText(ctx)
 	case "read":
@@ -179,23 +209,57 @@ func (t memTool) save(ctx context.Context, in toolArgs) (string, error) {
 	return "saved: " + name, nil
 }
 
-func (t memTool) forget(ctx context.Context, in toolArgs) (string, error) {
+// propose 提交一条记忆给服务端当场裁决；不直接写库，写与不写都由
+// adjudicate 决定（add/update/supersede/reject/ask）。
+func (t memTool) propose(ctx context.Context, in toolArgs) (Verdict, error) {
+	return t.m.adjudicate(ctx, Op{
+		Name: in.Name, Type: in.Type, Descr: in.Descr, Body: in.Body,
+		Entities: in.Entities, Related: in.Related, Reason: in.Reason,
+	}, in.Confirm)
+}
+
+// forget 软失效一条记忆：只置 invalid_at（行保留，history 可见），不物理
+// 删除；作用域由 ctx 的 tenant+space 决定，不能跨空间失效。L0 规则与
+// propose 同级保护：未确认只排队并问一句，confirm=true 必须命中排队确认。
+func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) {
 	name := CleanName(in.Name)
 	if name == "" {
-		return "", fmt.Errorf("name is required")
+		return "", false, fmt.Errorf("name is required")
 	}
 	sc, _ := scope.FromContext(ctx)
-	if _, err := t.m.store.Get(ctx, name); err != nil {
-		return "no such memory: " + name, nil
+	row, err := t.m.store.Get(ctx, name)
+	if errors.Is(err, ErrNotFound) || (err == nil && row.Invalid()) {
+		return "no such memory: " + name, true, nil
 	}
-	err := t.m.store.ApplyOps(ctx, []Op{{
-		Kind: "delete", Name: name, Reason: in.Reason,
-	}}, sc.SessionID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = "forgotten by user"
+	}
+	if LooksLikeSecret(reason) {
+		return "refused: reason looks like a credential", false, nil
+	}
+	if t.m.isL0(name) && !in.Confirm {
+		t.m.queuePending(ctx, Op{Kind: "invalidate", Name: name, Reason: reason})
+		return fmt.Sprintf("ask: 修改规则《%s》需要你确认，确认吗？"+
+			"（还没失效；用户确认后用 confirm=true 再调用 op=forget）", name), false, nil
+	}
+	if in.Confirm && !t.m.pendingFor(ctx, name, "invalidate") {
+		return "refused: no pending confirmation for " + name + "; ask the user first", false, nil
+	}
+	if err := t.m.store.ApplyOps(ctx, []Op{{
+		Kind: "invalidate", Name: name, Reason: reason,
+	}}, sc.SessionID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "no such memory: " + name, true, nil
+		}
+		return "", false, err
+	}
+	t.m.clearPending(ctx, name)
 	t.m.markDirty(sc)
-	return "forgotten: " + name, nil
+	return "invalidated: " + name + " (no longer used; kept in history)", false, nil
 }
 
 // read 按名取正文；单次结果 ≤readResultRunes 字，超长用 offset 分页。
@@ -205,7 +269,7 @@ func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 		return "", false, fmt.Errorf("name is required")
 	}
 	r, err := t.m.store.Get(ctx, name)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) || (err == nil && r.Invalid()) {
 		return "no such memory: " + name +
 			" (not in the index; trust the index and do not guess)", true, nil
 	}

@@ -219,7 +219,7 @@ func main() {
 	if mem != nil {
 		t := mem.WriteTool()
 		if t == nil {
-			t = mem.ReadTool()
+			t = mem.ChatTool()
 		}
 		toolSet = append(toolSet, t)
 		permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)

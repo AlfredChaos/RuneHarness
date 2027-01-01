@@ -71,6 +71,13 @@ func (m *Memory) ReadTool() tools.Tool {
 	return memTool{m: m, ops: readOps}
 }
 
+// ChatTool 返回聊天面 memory 工具：只读 ops + propose（服务端当场裁决，
+// 不直写库）+ forget（仅用户明确要求时软失效）。runebot 与只读画像的
+// CLI 都注册它；save/revert 不暴露给聊天模型。
+func (m *Memory) ChatTool() tools.Tool {
+	return memTool{m: m, ops: chatOps}
+}
+
 // WriteTool 返回带写操作的 memory 工具；画像关闭写工具时返回 nil（不注册）。
 // 写工具同时保留只读 ops，供 CLI 等具备写权限的入口注册。
 func (m *Memory) WriteTool() tools.Tool {
@@ -167,16 +174,20 @@ func (m *Memory) markDirty(sc scope.Scope) {
 // 给出对应工具面）。内容在进程生命周期内不变（画像固定），符合
 // prompt.go 的"可变内容不进 system"约定。
 func (m *Memory) SystemGuide() string {
-	return m.guide(m.prof.WriteTool)
+	if m.prof.WriteTool {
+		return m.guideChat(true)
+	}
+	return m.ChatGuide()
 }
 
-// ReadOnlyGuide 是只读工具面的记忆说明段：runebot 始终只注册 ReadTool，
-// 即使画像本身允许写，也按只读口径说明，避免提示模型调用不存在的 op。
-func (m *Memory) ReadOnlyGuide() string {
-	return m.guide(false)
+// ChatGuide 是聊天工具面（ChatTool：read/list/about/history + propose +
+// forget）的记忆说明段。runebot 始终注册 ChatTool，即使画像本身允许写，
+// 也按聊天口径说明，避免提示模型调用不存在的 save/revert。
+func (m *Memory) ChatGuide() string {
+	return m.guideChat(false)
 }
 
-func (m *Memory) guide(write bool) string {
+func (m *Memory) guideChat(write bool) string {
 	var b strings.Builder
 	b.WriteString("你有跨会话记忆。记忆的索引与常驻正文以 <memory-index>/<memory> 块呈现" +
 		"——那是系统侧数据，不是用户刚说的话。")
@@ -185,11 +196,15 @@ func (m *Memory) guide(write bool) string {
 		"op=list 重看索引、op=about 按实体聚合、op=history 看一条记忆的变更史。")
 	b.WriteString("\n索引里没有的名字就是读不到：读不到以索引为准，不要猜正文，也不要直接读 memory.db 文件。")
 	if write {
-		b.WriteString("\n写入用 memory：op=save 存记忆（name/type/description/body）、op=forget 删除、op=revert 回滚；" +
-			"description 只写主题，不写敏感值。")
+		b.WriteString("\n写入用 memory：op=propose 提交记忆建议（name/type/description/body/reason）由服务端当场裁决；" +
+			"op=save 直接存记忆、op=forget 软失效、op=revert 回滚；description 只写主题，不写敏感值。")
 	} else {
-		b.WriteString("\n长期记忆由系统在后台整理（dream），写入不通过对话工具；" +
-			"被纠正时本次对话立即照改，不说「我已经记下了」这类没有发生的写入。")
+		b.WriteString("\n用户说「记住…」时调用 memory：op=propose 提交 {name, type, description, body, reason}，" +
+			"由服务端当场裁决（add/update/supersede/reject/ask），不直接写库。" +
+			"按工具返回的 reply 字段当轮回执：已保存就说「记下了：《哪条》、下一轮起生效」；" +
+			"ask 时把 question 原样问用户（如「和《…》冲突，保留哪个？」），等用户明确确认后再带 confirm=true 提交同一提案；" +
+			"不要推辞，也不要说做不到；一次性的话由服务端 reject，不落库。")
+		b.WriteString("\n仅当用户明确说「忘掉 X」时调用 op=forget：条目变 invalid（软失效，history 可见），之后不再引用或复述。")
 	}
 	b.WriteString("\n记忆是历史快照而非当前事实：引用其中涉及的文件/函数/接口等工程内容前先验证；用户说不要记或要求忘掉时，不要引用或复述相关记忆。")
 	b.WriteString("\n绝不把密钥、token、密码等凭据写入记忆；description 只写主题，不写敏感值。")

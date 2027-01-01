@@ -24,16 +24,21 @@ const (
 
 // Row 是一条记忆记录（当前信念视图）。
 type Row struct {
-	Name       string   // slug，写路径上由 CleanName 清洗
-	Type       string   // 画像字典里的类型名
-	Descr      string   // 一句话描述，进索引
-	Body       string   // Markdown 正文
-	Entities   []string // 涉及的实体标签（写时归一）
-	Related    []string // 关联的记忆名
-	SourceSess string   // 来源会话
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	Name          string   // slug，写路径上由 CleanName 清洗
+	Type          string   // 画像字典里的类型名
+	Descr         string   // 一句话描述，进索引
+	Body          string   // Markdown 正文
+	Entities      []string // 涉及的实体标签（写时归一）
+	Related       []string // 关联的记忆名
+	SourceSess    string   // 来源会话
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	InvalidAt     time.Time // 非零 = 已软失效（forget/supersede），行保留供 history 追溯
+	InvalidReason string    // 失效原因
 }
+
+// Invalid 报告该条已软失效（不再进索引、正文与候选集）。
+func (r Row) Invalid() bool { return !r.InvalidAt.IsZero() }
 
 // Header 是索引渲染用的记忆头（不含正文）；SizeBytes 是正文 UTF-8 字节数，
 // 索引行展示用（"3,041 B"）。
@@ -48,7 +53,7 @@ type Header struct {
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。
 type Change struct {
 	ID          int64  // memory_log.id——revert 的精确定位锚点
-	Op          string // upsert | supersede | delete | merge-into | revert
+	Op          string // upsert | update | supersede | invalidate | delete | merge-into | revert
 	Name        string
 	OldBody     string
 	NewBody     string
@@ -60,7 +65,7 @@ type Change struct {
 
 // Op 是一次记忆写操作；dream 产出、工具产出，经校验后进 ApplyOps。
 type Op struct {
-	Kind        string   `json:"op"`   // upsert | supersede | delete | merge-into
+	Kind        string   `json:"op"`   // upsert | update | supersede | invalidate | delete | merge-into
 	Name        string   `json:"name"` // merge-into 时是来源名
 	Type        string   `json:"type"`
 	Descr       string   `json:"description"`
@@ -94,6 +99,8 @@ type Store interface {
 	// About 返回实体标签含 entity 的记忆行。
 	About(ctx context.Context, entity string) ([]Row, error)
 	// ApplyOps 在单事务内应用一批操作：写行 + 写流水。sess 是来源会话。
+	// upsert/update/supersede 写行并记流水；invalidate 只置 invalid_at（行保留）；
+	// delete/merge-into 物理删除（仅 dream 整理/人工路径用）。
 	ApplyOps(ctx context.Context, ops []Op, sess string) error
 	// History 返回一条记忆的变更流水（新在前）。
 	History(ctx context.Context, name string) ([]Change, error)

@@ -275,7 +275,7 @@ func main() {
 				env.Tools = registry.Specs()
 			}
 			if env.MemoryGuide == "" && mem != nil {
-				env.MemoryGuide = mem.ReadOnlyGuide()
+				env.MemoryGuide = mem.ChatGuide()
 			}
 			// 记忆常驻：每轮比对 memory_log 版本，变了才用 Render 的新块
 			// 重建 system——dream 写完规则下一轮生效，位置固定在最前。
@@ -415,7 +415,8 @@ func main() {
 }
 
 // botTools 是 bot 暴露给模型的完整工具面：get_current_time、cron 三件套
-// （store 非 nil 时）与只读 memory。CLI/TUI 的工具面不在此列。
+// （store 非 nil 时）与 memory（ChatTool：只读 op + propose + forget）。
+// CLI/TUI 的工具面不在此列。
 func botTools(mem *memory.Memory, cronStore *cron.Store) []tools.Tool {
 	out := []tools.Tool{tools.CurrentTime{}}
 	if cronStore != nil {
@@ -428,13 +429,14 @@ func botTools(mem *memory.Memory, cronStore *cron.Store) []tools.Tool {
 	return out
 }
 
-// memoryTool 返回 bot 注册的记忆工具：始终只读（read/list/about/history），
-// save/forget/revert 不暴露给聊天模型，写入交给 dream。
+// memoryTool 返回 bot 注册的记忆工具（ChatTool）：read/list/about/history +
+// propose（服务端当场裁决，不直写库）+ forget（仅用户明确「忘掉 X」时软失效）；
+// save/revert 不暴露给聊天模型。
 func memoryTool(mem *memory.Memory) tools.Tool {
 	if mem == nil {
 		return nil
 	}
-	return mem.ReadTool()
+	return mem.ChatTool()
 }
 
 func envOr(key, def string) string {

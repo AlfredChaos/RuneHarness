@@ -11,8 +11,9 @@ import (
 	"runeharness/internal/tools"
 )
 
-// 生产 bot 注册的记忆工具只有只读 op；companion 画像也不影响只读面。
-func TestMemoryToolIsReadOnlyInBot(t *testing.T) {
+// 生产 bot 注册的记忆工具：只读 op + propose（服务端裁决）+ forget（软失效）；
+// save/revert 不暴露给聊天模型。
+func TestMemoryToolOpsInBot(t *testing.T) {
 	mem, err := memory.New(nil, nil, memory.Config{
 		DBPath:  ":memory:",
 		Profile: memory.Lookup("companion"),
@@ -36,10 +37,10 @@ func TestMemoryToolIsReadOnlyInBot(t *testing.T) {
 	props := spec.Parameters["properties"].(map[string]any)
 	ops := props["op"].(map[string]any)["enum"].([]string)
 	got := strings.Join(ops, ",")
-	if got != "read,list,about,history" {
-		t.Fatalf("bot memory ops = %q, want read,list,about,history", got)
+	if got != "read,list,about,history,propose,forget" {
+		t.Fatalf("bot memory ops = %q, want read,list,about,history,propose,forget", got)
 	}
-	for _, forbidden := range []string{"save", "forget", "revert"} {
+	for _, forbidden := range []string{"save", "revert"} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("bot memory tool must not expose %q: %v", forbidden, ops)
 		}
