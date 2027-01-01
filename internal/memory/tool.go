@@ -271,7 +271,8 @@ func (t memTool) forget(ctx context.Context, in toolArgs) (string, bool, error) 
 
 // read 按名取正文；单次结果 ≤readResultRunes 字，超长用 offset 分页。
 // 已被取代（superseded）的旧条目仍可读，但头部标「已取代」、末尾强制追加
-// ⚠ 告警指向当前有效版本；被 forget 的条目不可读（隐私语义不变）。
+// ⚠ 告警指向当前有效版本（只认结构化 supersedes 链上的现行 successor）；
+// 被 forget 的条目、或 successor 已被删除的旧条不可读（隐私语义不变）。
 func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 	name := CleanName(in.Name)
 	if name == "" {
@@ -302,31 +303,26 @@ func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 	return out, false, err
 }
 
-// supersededBy 找 name 的现行取代者：优先 supersedes 反向边，其次
-// invalidated_reason 的 "superseded by <name>: …" 前缀；若取代者自己也被
-// 更替（A←B←C 链），沿链走到现行版本。都没有返回 ""。
+// supersededBy 沿结构化 supersedes 反向边找 name 的现行取代版本：先找直接
+// 取代者，若它自己也被更替（A←B←C 链）则继续上行；任一环被删除（没有
+// 当前有效版本）或链断都返回 ""。只看 supersedes 列，不解析自由文本
+// invalidated_reason——forget 的 reason 由调用方提供，可伪造 "superseded by"
+// 前缀，信任它会让 forgotten 条目被重新读出。
 func (m *Memory) supersededBy(ctx context.Context, r Row) string {
-	cur := r
+	cur := r.Name
 	for range 16 {
-		by := ""
-		if b, err := m.store.SupersededBy(ctx, cur.Name); err == nil && b != "" {
-			by = b
-		} else if strings.HasPrefix(cur.InvalidReason, "superseded by ") {
-			rest := strings.TrimPrefix(cur.InvalidReason, "superseded by ")
-			if i := strings.Index(rest, ":"); i > 0 {
-				rest = rest[:i]
-			}
-			by = CleanName(strings.TrimSpace(rest))
-		}
-		if by == "" {
+		by, err := m.store.SupersededBy(ctx, cur)
+		if err != nil || by == "" {
 			return ""
 		}
 		next, err := m.store.Get(ctx, by)
-		if err != nil || !next.Invalid() {
-			// 取代者不存在或已是现行版本：by 就是当前有效版本名。
-			return by
+		if err != nil {
+			return "" // 取代者已被删除：无当前有效版本
 		}
-		cur = next
+		if !next.Invalid() {
+			return next.Name
+		}
+		cur = next.Name
 	}
 	return ""
 }
@@ -469,11 +465,17 @@ func (t memTool) history(ctx context.Context, in toolArgs) (string, error) {
 	if row, err := t.m.store.Get(ctx, name); err == nil && row.Supersedes != "" {
 		fmt.Fprintf(&b, "取代：%s\n", row.Supersedes)
 	}
-	// 按时间线（旧→新）列出每一版：版本号、log id、时间、op、旧→新、reason。
+	// 按时间线（旧→新）列出每一版：版本号、log id、有效时间（取日志
+	// valid_from，与 read/index 的生效/失效日期一致；老日志回落写入时刻）、
+	// op、旧→新、reason。
 	for i := len(changes) - 1; i >= 0; i-- {
 		c := changes[i]
+		when := c.ValidFrom
+		if when.IsZero() {
+			when = c.At
+		}
 		fmt.Fprintf(&b, "- v%d #%d %s %s (%s) %s\n", len(changes)-i, c.ID,
-			c.At.Format("2006-01-02 15:04"), c.Op, c.Sess, c.Reason)
+			when.Format("2006-01-02 15:04"), c.Op, c.Sess, c.Reason)
 		if c.OldBody != "" || c.NewBody != "" {
 			fmt.Fprintf(&b, "  旧→新：%s → %s\n",
 				clipOneLine(c.OldBody, 80), clipOneLine(c.NewBody, 80))

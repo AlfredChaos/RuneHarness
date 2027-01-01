@@ -255,10 +255,13 @@ func (m *Memory) verifySpace(ctx context.Context, manual, dryRun bool) (VerifySt
 		case "stale":
 			stats.Stale++
 		case "correct":
+			// 校正修的是同一条事实的表述：生效时刻继承原条目，不让复验当天
+			// 顶掉「现行 · YYYY-MM-DD 起」。
 			op := Op{
 				Kind: "supersede", Name: it.row.Name, Type: it.row.Type,
 				Descr: v.Descr, Body: v.Body, Reason: v.Reason,
 				SourceMsgID: it.prov.SourceMsgID, SourceSess: it.prov.Sess,
+				ValidFrom: effectiveValidFrom(it.row.ValidFrom, it.row.UpdatedAt),
 			}
 			if op.Descr == "" {
 				op.Descr = it.row.Descr

@@ -77,6 +77,9 @@ type Change struct {
 	Sess        string
 	SourceMsgID int64 // memory_log.source_msg_id：dream 批次末行消息 id（0=无）
 	At          time.Time
+	// ValidFrom 是这次变更的实际有效时刻（memory_log.valid_from，取源消息
+	// 时间或 supersede 生效时间）；零值 = 老日志没有记录，展示回落 At。
+	ValidFrom time.Time
 }
 
 // Op 是一次记忆写操作；dream 产出、工具产出，经校验后进 ApplyOps。
@@ -119,7 +122,8 @@ type Store interface {
 	List(ctx context.Context) ([]Header, error)
 	// Get 按名取一条记忆；不存在返回 ErrNotFound。
 	Get(ctx context.Context, name string) (Row, error)
-	// SupersededBy 返回把 name 取代为现行版本的记忆名；没有返回 ""。
+	// SupersededBy 返回直接取代 name 的条目名（supersedes 反向边；取代者
+	// 自己可能已被更替，调用方沿链走到现行版本）；没有返回 ""。
 	SupersededBy(ctx context.Context, name string) (string, error)
 	// BodiesOf 返回指定类型的完整记忆行；types 为空返回全部。
 	BodiesOf(ctx context.Context, types []string) ([]Row, error)

@@ -162,8 +162,9 @@ func TestMigrateV3ToV4AddsUsageAndVerify(t *testing.T) {
 	}
 }
 
-// v4 → v5（#20 时效与因果）：幂等补 valid_from 与 supersedes 两列；已有行
-// 与失效行都不受损。模拟中断重跑：valid_from 已加但 user_version 仍为 4。
+// v4 → v5（#20 时效与因果）：幂等补 memories.valid_from / supersedes 与
+// memory_log.valid_from；已有行、失效行与老日志都不受损。模拟中断重跑：
+// valid_from 已加但 user_version 仍为 4。
 func TestMigrateV4ToV5AddsTemporalColumnsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memory.db")
 	db, err := sql.Open("sqlite", "file:"+path)
@@ -219,6 +220,12 @@ func TestMigrateV4ToV5AddsTemporalColumnsIdempotent(t *testing.T) {
 		 VALUES ('t1', ?, 'gone', 'user', 'd', 'old body', 1, 1, 9, 'forget')`, space); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(
+		`INSERT INTO memory_log (tenant_id, space, name, op, old_body, new_body,
+		                         reason, sess, source_msg_id, created_at)
+		 VALUES ('t1', ?, 'alive', 'upsert', '', 'v4 body', '', 's1', 0, 7)`, space); err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 
 	st, err := Open(path, prof)
@@ -238,6 +245,13 @@ func TestMigrateV4ToV5AddsTemporalColumnsIdempotent(t *testing.T) {
 		if !cols[c] {
 			t.Fatalf("missing column %q after v4→v5: %v", c, cols)
 		}
+	}
+	logCols, err := tableCols(st.db, "memory_log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !logCols["valid_from"] {
+		t.Fatalf("missing memory_log.valid_from after v4→v5: %v", logCols)
 	}
 	ctx := ctxFor("t1", "/ws/proj", "s1")
 	// 老行不受损：valid_from 回落零值、supersedes 空；失效行仍保留 invalid_at。
@@ -260,6 +274,23 @@ func TestMigrateV4ToV5AddsTemporalColumnsIdempotent(t *testing.T) {
 	fresh, err := st.Get(ctx, "fresh")
 	if err != nil || fresh.ValidFrom.Unix() != at.Unix() || fresh.Supersedes != "alive" {
 		t.Fatalf("temporal columns not persisted: %+v err=%v", fresh, err)
+	}
+	// 老日志 valid_from 留 0（展示回落 At），不因迁移清空。
+	oldLogs, err := st.History(ctx, "alive")
+	if err != nil || len(oldLogs) != 2 {
+		t.Fatalf("alive history after migration: %+v err=%v", oldLogs, err)
+	}
+	oldUpsert := oldLogs[1]
+	if oldUpsert.Op != "upsert" || !oldUpsert.ValidFrom.IsZero() || oldUpsert.At.Unix() != 7 {
+		t.Fatalf("pre-v5 log row damaged: %+v", oldUpsert)
+	}
+	// 新日志记有效时刻：新条 upsert 与旧条 invalidate 都用源消息时间 at。
+	newLogs, err := st.History(ctx, "fresh")
+	if err != nil || len(newLogs) != 1 || newLogs[0].ValidFrom.Unix() != at.Unix() {
+		t.Fatalf("new log valid_from: %+v err=%v", newLogs, err)
+	}
+	if oldLogs[0].Op != "invalidate" || oldLogs[0].ValidFrom.Unix() != at.Unix() {
+		t.Fatalf("supersede invalidate log valid_from: %+v", oldLogs[0])
 	}
 	// 再次 Open：幂等，不报 duplicate column。
 	st.Close()

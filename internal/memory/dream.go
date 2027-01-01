@@ -863,8 +863,14 @@ func (m *Memory) validateOps(ctx context.Context, ops []Op, allowDelete bool) []
 			}
 		case "supersede":
 			// 同名 supersede 覆盖旧版；不同名更替必须显式给 supersedes
-			//（指向一条存在且不同于自己的旧条目）。
-			if !exists[op.Name] && !(op.Supersedes != "" && exists[op.Supersedes]) {
+			//（指向一条存在且不同于自己的旧条目）。非空 supersedes 无条件
+			// 校验存在——不因 op.Name 已存在（更新同名条目又声称取代另一条）
+			// 而放过悬空目标。
+			if op.Supersedes != "" && !exists[op.Supersedes] {
+				reject(op, "supersedes target does not exist")
+				continue
+			}
+			if !exists[op.Name] && op.Supersedes == "" {
 				reject(op, "supersede target does not exist")
 				continue
 			}
@@ -976,7 +982,7 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 	}
 	resp, err := m.llm.Chat(ctx, []agent.Message{
 		{Role: agent.RoleSystem, Content: "你是记忆整理器。今天是 " + time.Now().Format("2006-01-02") + "。\n\n" +
-			tidyContract + "\n" + opsContractNoDelete},
+			tidyContract + "\n" + causalBodyPrompt + "\n" + opsContractNoDelete},
 		{Role: agent.RoleUser, Content: b.String()},
 	}, nil, nil)
 	if err != nil {
@@ -987,6 +993,9 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 	if len(ops) == 0 {
 		return 0, nil
 	}
+	// 整理没有新的源消息：生效时刻继承原条目（不能让零值在 ApplyOps 回落
+	// 成整理当天，否则「现行 · YYYY-MM-DD 起」与旧条失效日期被改写）。
+	inheritTidyValidFrom(ops, rows)
 	n := 0
 	for _, op := range ops {
 		if op.Kind == "merge-into" || op.Kind == "delete" {
@@ -1001,6 +1010,36 @@ func (m *Memory) tidy(ctx context.Context, dryRun bool) (int, []string) {
 		return 0, nil
 	}
 	return n, nil
+}
+
+// inheritTidyValidFrom 为 tidy 的写操作补回原条目的有效时间：整理是对已有
+// 条目的合并/清洗，没有新的源消息，不能把「现行 · YYYY-MM-DD 起」或旧条
+// 的失效日期重置成整理当天。优先取同名原条目的 valid_from，跨名 supersede
+// 时取被取代条目的；老数据 valid_from=0 时回落展示口径的 updated_at（与
+// effectiveValidFrom 一致），避免零值在 ApplyOps 里回落成现在。真正新建
+// 且没有来源的条目留给 ApplyOps 回落写入时刻。
+func inheritTidyValidFrom(ops []Op, rows []Row) {
+	byName := make(map[string]Row, len(rows))
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind != "upsert" && op.Kind != "supersede" && op.Kind != "update" {
+			continue
+		}
+		if !op.ValidFrom.IsZero() {
+			continue
+		}
+		src, ok := byName[op.Name]
+		if !ok && op.Supersedes != "" {
+			src, ok = byName[op.Supersedes]
+		}
+		if !ok {
+			continue
+		}
+		op.ValidFrom = effectiveValidFrom(src.ValidFrom, src.UpdatedAt)
+	}
 }
 
 func (m *Memory) bumpFailures(ctx context.Context) {

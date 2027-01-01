@@ -7,6 +7,7 @@ package memory
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -240,5 +241,263 @@ func TestSupersededLongBodyKeepsWarningOnEveryPage(t *testing.T) {
 	}
 	if seen < 2 {
 		t.Fatalf("expected at least 2 pages for 5,000-char body, got %d", seen)
+	}
+}
+
+// tidy 是对已有条目的合并/清洗，没有新源消息：不得把原条目的 valid_from
+// 或跨名 supersede 旧条的 invalid_at 重置成整理当天；老数据 valid_from=0
+// 时回落其展示口径的 updated_at，不回落 now。tidy 提示也带因果四段模板。
+func TestTidyPreservesValidFromAndInvalidAt(t *testing.T) {
+	raw := `[
+	  {"op":"supersede","name":"beta","supersedes":"gamma","type":"project",
+	   "description":"beta merged","body":"beta fact + gamma fact merged","reason":"gamma outdated"},
+	  {"op":"merge-into","name":"alpha","target":"beta","reason":"alpha duplicate of beta"},
+	  {"op":"supersede","name":"legacy","type":"project",
+	   "description":"legacy cleaned","body":"legacy fact cleaned","reason":"cleanup"}
+	]`
+	llm := &fakeLLM{replies: []string{raw}}
+	m, err := New(&fakeSess{}, llm, Config{DBPath: ":memory:", Profile: Lookup("coding")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ctx := ctxFor("t1", "/ws/proj", "cur")
+	dec := func(day int) time.Time { return time.Date(2026, 12, day, 9, 0, 0, 0, time.Local) }
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "alpha", Type: "project", Descr: "alpha", Body: "alpha fact", ValidFrom: dec(20)},
+		{Kind: "upsert", Name: "beta", Type: "project", Descr: "beta", Body: "beta fact", ValidFrom: dec(28)},
+		{Kind: "upsert", Name: "gamma", Type: "project", Descr: "gamma", Body: "gamma old fact", ValidFrom: dec(10)},
+		{Kind: "upsert", Name: "legacy", Type: "project", Descr: "legacy", Body: "legacy fact"},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := m.store.(*store)
+	if !ok {
+		t.Fatalf("unexpected store %T", m.store)
+	}
+	// legacy 模拟 v4 老数据：valid_from=0，updated_at 钉在 12-15（展示回落日期）。
+	if _, err := st.db.Exec(`UPDATE memories SET valid_from=0, updated_at=? WHERE name='legacy'`,
+		dec(15).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// 把 seeded 条目的 updated_at 也钉到各自日期，避免与“今天”混淆。
+	for name, day := range map[string]int{"alpha": 20, "beta": 28, "gamma": 10} {
+		if _, err := st.db.Exec(`UPDATE memories SET updated_at=? WHERE name=?`, dec(day).Unix(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	merged, _ := m.tidy(ctx, false)
+	if merged != 1 {
+		t.Fatalf("tidy merged = %d, want 1 (alpha)", merged)
+	}
+	// tidy 提示带因果四段模板与取代措辞。
+	for _, want := range []string{"起因", "结果", "状态", "已于 YYYY-MM-DD 被"} {
+		if !strings.Contains(llm.lastSys, want) {
+			t.Fatalf("tidy prompt missing causal template %q:\n%s", want, llm.lastSys)
+		}
+	}
+	if _, err := m.store.Get(ctx, "alpha"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("merged source alpha should be deleted: %v", err)
+	}
+	beta, err := m.store.Get(ctx, "beta")
+	if err != nil || beta.Body != "beta fact + gamma fact merged" || beta.Supersedes != "gamma" ||
+		beta.ValidFrom.Format("2006-01-02") != "2026-12-28" {
+		t.Fatalf("beta must keep original valid_from 2026-12-28 and supersedes gamma: %+v err=%v", beta, err)
+	}
+	gamma, err := m.store.Get(ctx, "gamma")
+	if err != nil || !gamma.Invalid() ||
+		gamma.InvalidAt.Format("2006-01-02") != "2026-12-28" {
+		t.Fatalf("gamma invalid_at must be the superseding fact's effective time 2026-12-28: %+v err=%v", gamma, err)
+	}
+	legacy, err := m.store.Get(ctx, "legacy")
+	if err != nil || legacy.ValidFrom.Format("2006-01-02") != "2026-12-15" {
+		t.Fatalf("legacy valid_from=0 must fall back to old updated_at 2026-12-15, not tidy day: %+v err=%v", legacy, err)
+	}
+	idx, err := m.IndexText(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"现行 · 2026-12-28 起", "现行 · 2026-12-15 起",
+	} {
+		if !strings.Contains(idx, want) {
+			t.Fatalf("index missing %q after tidy:\n%s", want, idx)
+		}
+	}
+	if strings.Contains(idx, "gamma") || strings.Contains(idx, "alpha") {
+		t.Fatalf("superseded/deleted entries leaked into index:\n%s", idx)
+	}
+	today := time.Now().Format("2006-01-02")
+	if strings.Contains(idx, "现行 · "+today+" 起") {
+		t.Fatalf("tidy reset a valid_from date to today (%s):\n%s", today, idx)
+	}
+	// 旧条 history 的 invalidate 有效时间与 read 的「已取代（日期）」一致。
+	hist, err := m.ReadTool().Run(ctx, json.RawMessage(`{"op":"history","name":"gamma"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(hist, "2026-12-28") {
+		t.Fatalf("gamma history missing effective invalidation time 2026-12-28:\n%s", hist)
+	}
+}
+
+// 悬空 supersedes 必须被拒：validateOps 无条件校验目标存在；ApplyOps 在目标
+// 缺失或已非现行（UPDATE 影响 0 行）时报错并整批回滚。
+func TestDanglingSupersedesRejectedEverywhere(t *testing.T) {
+	m, ctx := newTestMem(t)
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "upsert", Name: "keep", Type: "project", Descr: "keep", Body: "keep body text",
+		ValidFrom: time.Date(2026, 12, 20, 9, 0, 0, 0, time.Local),
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	// validateOps：op.Name 已存在、Supersedes 指向不存在的名字 → 拒收；
+	// 合法的同名 supersede（无 supersedes）仍通过。
+	ops := m.validateOps(ctx, []Op{
+		{Kind: "supersede", Name: "keep", Type: "project", Descr: "keep",
+			Body: "keep body text updated", Reason: "update", Supersedes: "ghost"},
+		{Kind: "supersede", Name: "keep", Type: "project", Descr: "keep",
+			Body: "keep body text updated", Reason: "update"},
+	}, false)
+	if len(ops) != 1 || ops[0].Supersedes != "" {
+		t.Fatalf("dangling supersedes must be rejected, valid same-name kept: %+v", ops)
+	}
+
+	// ApplyOps 直接路径：新条 + 悬空 supersedes → 报错且整批回滚。
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "supersede", Name: "ghost-new", Supersedes: "ghost",
+		Type: "project", Descr: "d", Body: "b", Reason: "r",
+	}}, "s1"); err == nil {
+		t.Fatal("ApplyOps must reject missing supersedes target")
+	}
+	if _, err := m.store.Get(ctx, "ghost-new"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rolled-back op leaked row: %v", err)
+	}
+	if h, _ := m.store.History(ctx, "ghost-new"); len(h) != 0 {
+		t.Fatalf("rolled-back op leaked log: %+v", h)
+	}
+	// op.Name 已存在 + Supersedes 悬空：同样报错，keep 保持不变。
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "supersede", Name: "keep", Supersedes: "ghost",
+		Type: "project", Descr: "keep", Body: "rewritten body text", Reason: "r",
+	}}, "s1"); err == nil {
+		t.Fatal("ApplyOps must reject dangling supersedes even when op.Name exists")
+	}
+	keep, err := m.store.Get(ctx, "keep")
+	if err != nil || keep.Body != "keep body text" || keep.Supersedes != "" || keep.Invalid() {
+		t.Fatalf("failed supersede damaged keep: %+v err=%v", keep, err)
+	}
+
+	// 目标已被取代（非现行）：ApplyOps 不能用 0 行 UPDATE 静默通过。
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "supersede", Name: "keep-v2", Supersedes: "keep",
+			Type: "project", Descr: "keep v2", Body: "keep body text", Reason: "replace"},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "supersede", Name: "keep-v2", Supersedes: "keep",
+		Type: "project", Descr: "keep v2", Body: "keep body text v3", Reason: "replace again",
+	}}, "s1"); err == nil {
+		t.Fatal("ApplyOps must reject supersedes target that is not current")
+	}
+	v2, err := m.store.Get(ctx, "keep-v2")
+	if err != nil || v2.Body != "keep body text" || v2.Invalid() {
+		t.Fatalf("failed 0-row supersede damaged keep-v2: %+v err=%v", v2, err)
+	}
+}
+
+// forget 的自由文本 reason 不能伪造取代关系（旧条不可被重新读出）；取代者
+// 被删除后旧条也按“无当前有效版本”处理。
+func TestForgetReasonCannotForgeSupersedeAndDeletedSuccessorUnreadable(t *testing.T) {
+	m, ctx := newTestMem(t)
+	tool := m.ChatTool()
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "secret-note", Type: "project", Descr: "秘密",
+			Body: "需要忘掉的正文", ValidFrom: time.Date(2026, 12, 20, 9, 0, 0, 0, time.Local)},
+		{Kind: "upsert", Name: "old-fact", Type: "project", Descr: "旧事实",
+			Body: "旧事实正文", ValidFrom: time.Date(2026, 12, 20, 9, 0, 0, 0, time.Local)},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	// 伪造 superseded by 前缀的 forget reason：read 必须仍当 forget 处理。
+	out, err := tool.Run(ctx, json.RawMessage(
+		`{"op":"forget","name":"secret-note","reason":"superseded by old-fact: user asked"}`))
+	if err != nil || !strings.Contains(out, "invalidated: secret-note") {
+		t.Fatalf("forget: %q err=%v", out, err)
+	}
+	read, err := tool.Run(ctx, json.RawMessage(`{"op":"read","name":"secret-note"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read, "no such memory") || strings.Contains(read, "需要忘掉的正文") {
+		t.Fatalf("forged forget reason must not make forgotten entry readable: %q", read)
+	}
+	// 真正被取代的旧条可读且带告警。
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "supersede", Name: "new-fact", Supersedes: "old-fact", Type: "project",
+		Descr: "新事实", Body: "新事实正文", Reason: "改口",
+		ValidFrom: time.Date(2026, 12, 28, 9, 0, 0, 0, time.Local),
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	read, err = tool.Run(ctx, json.RawMessage(`{"op":"read","name":"old-fact"}`))
+	if err != nil || !strings.Contains(read, "当前有效版本：new-fact") {
+		t.Fatalf("superseded old entry should be readable with warning: %q err=%v", read, err)
+	}
+	// 删除 successor：旧条不再有现行有效版本 → 不可读（不显示已删除的名字）。
+	if err := m.store.ApplyOps(ctx, []Op{{
+		Kind: "delete", Name: "new-fact", Reason: "user asked",
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if by, err := m.store.SupersededBy(ctx, "old-fact"); err != nil || by != "" {
+		t.Fatalf("SupersededBy after successor deleted = %q err=%v, want empty", by, err)
+	}
+	read, err = tool.Run(ctx, json.RawMessage(`{"op":"read","name":"old-fact"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read, "no such memory") || strings.Contains(read, "new-fact") ||
+		strings.Contains(read, "旧事实正文") {
+		t.Fatalf("old entry with deleted successor must be treated as no current version: %q", read)
+	}
+}
+
+// history 展示每版的实际有效时间（memory_log.valid_from），不是日志写入时刻。
+func TestHistoryShowsEffectiveTime(t *testing.T) {
+	m, ctx := newTestMem(t)
+	tool := m.ReadTool()
+	dec20 := time.Date(2026, 12, 20, 9, 0, 0, 0, time.Local)
+	dec28 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.Local)
+	if err := m.store.ApplyOps(ctx, []Op{
+		{Kind: "upsert", Name: "memo", Type: "project", Descr: "备忘",
+			Body: "第一版", ValidFrom: dec20},
+		{Kind: "supersede", Name: "memo", Type: "project", Descr: "备忘",
+			Body: "第二版", Reason: "改口", ValidFrom: dec28},
+	}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	hist, err := m.store.History(ctx, "memo")
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("history: %+v err=%v", hist, err)
+	}
+	if hist[0].ValidFrom.Format("2006-01-02") != "2026-12-28" ||
+		hist[1].ValidFrom.Format("2006-01-02") != "2026-12-20" {
+		t.Fatalf("log valid_from = %v / %v, want 12-28 / 12-20",
+			hist[0].ValidFrom, hist[1].ValidFrom)
+	}
+	out, err := tool.Run(ctx, json.RawMessage(`{"op":"history","name":"memo"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i1, i2 := strings.Index(out, "2026-12-20"), strings.Index(out, "2026-12-28")
+	if i1 < 0 || i2 < 0 || i1 > i2 {
+		t.Fatalf("history must show effective dates 2026-12-20 then 2026-12-28:\n%s", out)
+	}
+	if today := time.Now().Format("2006-01-02"); today != "2026-12-20" && today != "2026-12-28" &&
+		strings.Contains(out, today) {
+		t.Fatalf("history must display effective time, not write day %s:\n%s", today, out)
 	}
 }
