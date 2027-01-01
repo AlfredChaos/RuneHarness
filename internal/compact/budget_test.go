@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"runeharness/internal/agent"
+	"runeharness/internal/memory"
+	"runeharness/internal/prompt"
 )
 
 // 每轮工具结果预算（#17）：工具结果总预算 20–30K、keepTurns 3–5 轮（按带工具
@@ -265,6 +267,99 @@ func TestLedgerFieldsAndBreakdown(t *testing.T) {
 			t.Fatalf("ledger JSON missing %s: %s", key, raw)
 		}
 	}
+}
+
+// splitSystemMemory 只切真实记忆块：真实 BuildBot 输出里 Guide 在 MemoryBody
+// 之前，且 Guide 正文行内就含 `<memory-index>/<memory>` 字面量。Guide 必须
+// 留在 system 里，记忆块只有 MemoryBody。
+func TestLedgerSplitRealBuildBotWithGuide(t *testing.T) {
+	m, err := memory.New(nil, nil, memory.Config{DBPath: ":memory:", Profile: memory.Lookup("companion")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	guide := m.ReadOnlyGuide()
+	if !strings.Contains(guide, "<memory-index>") {
+		t.Fatalf("guide fixture must mention <memory-index> inline: %q", guide[:80])
+	}
+	body := "<memory name=\"story-rules\" type=\"rules\">\n只写指定的角色\n</memory>\n" +
+		"<memory-index updated=\"2026-01-01T00:00:00Z\">\n- [rules] story-rules\n</memory-index>\n"
+	sys := prompt.BuildBot(prompt.Env{Soul: "SOUL", MemoryGuide: guide, MemoryBody: body})
+	if !strings.HasSuffix(sys, body) || !strings.Contains(sys, guide+"\n\n"+body) {
+		t.Fatalf("BuildBot layout changed: guide/body not adjacent at tail")
+	}
+	gotSys, gotMem := splitSystemMemory(sys)
+	wantSys, wantMem := TextTokens(strings.TrimSuffix(sys, body)), TextTokens(body)
+	if gotSys != wantSys || gotMem != wantMem {
+		t.Fatalf("split = (%d,%d), want (%d,%d); guide must stay in system and only MemoryBody in memory",
+			gotSys, gotMem, wantSys, wantMem)
+	}
+	// 旧的"最早标签"切法会把 Guide 切进 memory：确认修复确实改变了取值。
+	if probe := strings.Index(sys, "<memory-index>/<memory>"); probe < 0 || probe > len(sys)-len(body) {
+		t.Fatalf("inline guide literal position unexpected")
+	}
+	// 没有记忆块：全部算 system。
+	noMem := prompt.BuildBot(prompt.Env{Soul: "SOUL", MemoryGuide: guide})
+	if s, mm := splitSystemMemory(noMem); mm != 0 || s != TextTokens(noMem) {
+		t.Fatalf("no memory body: split = (%d,%d), want (%d,0)", s, mm, TextTokens(noMem))
+	}
+	// 只有索引块（没有 L0 常驻块）：索引块也算记忆。
+	idxOnly := prompt.BuildBot(prompt.Env{Soul: "SOUL", MemoryGuide: guide,
+		MemoryBody: "<memory-index updated=\"2026-01-01T00:00:00Z\">\n- [w] x\n</memory-index>\n"})
+	if s, mm := splitSystemMemory(idxOnly); mm <= 0 || s != TextTokens(strings.TrimSuffix(idxOnly, "<memory-index updated=\"2026-01-01T00:00:00Z\">\n- [w] x\n</memory-index>\n")) {
+		t.Fatalf("index-only body: split = (%d,%d)", s, mm)
+	}
+}
+
+// 短过期结果换成更长的索引时 stats.Saved ≤ 0，但 view_clear 已落库：Maintain
+// 必须采用 offload 的 next 视图（返回视图与落库折叠一致），不能停在旧视图。
+func TestMaintainAdoptsOffloadWhenSavedNonPositive(t *testing.T) {
+	c, st, ctx := newTestCompactor(t, &fakeLLM{})
+	readArgs := []byte(`{"path":"a.go"}`)
+	msgs := []agent.Message{
+		{Role: agent.RoleSystem, Content: "sys"},
+		{Role: agent.RoleUser, Content: "q"},
+		{Role: agent.RoleAssistant, ToolCalls: []agent.ToolCall{{ID: "r1", Name: "read_file", Arguments: readArgs}}},
+		{Role: agent.RoleTool, ToolCallID: "r1", Content: "tiny"}, // 极短旧结果
+		{Role: agent.RoleAssistant, Content: "next"},
+		{Role: agent.RoleAssistant, ToolCalls: []agent.ToolCall{{ID: "r2", Name: "read_file", Arguments: readArgs}}},
+		{Role: agent.RoleTool, ToolCallID: "r2", Content: "newer content"},
+		{Role: agent.RoleAssistant, Content: "done"},
+	}
+	view := recordAll(t, st, ctx, msgs...)
+	next, stats, err := c.offload(ctx, view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stats.Changed || stats.Saved > 0 {
+		t.Fatalf("fixture must produce Changed with Saved<=0, got changed=%v saved=%d", stats.Changed, stats.Saved)
+	}
+	if !strings.HasPrefix(toolContentByCall(next, "r1"), offloadedPrefix) {
+		t.Fatalf("offload must replace r1 with an index, got %.60q", toolContentByCall(next, "r1"))
+	}
+	// 用新库重放同一输入，走 Maintain。
+	c2, st2, ctx2 := newTestCompactor(t, &fakeLLM{})
+	view2 := recordAll(t, st2, ctx2, msgs...)
+	out, err := c2.Maintain(ctx2, view2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := toolContentByCall(out, "r1"); !strings.HasPrefix(got, offloadedPrefix) {
+		t.Fatalf("Maintain dropped the offload (r1 still %.60q): adopted view must match stored view_clear", got)
+	}
+	if loaded, err := st2.LoadHistory(ctx2, sessionID(ctx2)); err != nil || agent.ViewHash(loaded) != agent.ViewHash(out) {
+		t.Fatalf("folded view differs from returned view (err=%v)", err)
+	}
+}
+
+// toolContentByCall 返回指定 tool_call id 的结果内容。
+func toolContentByCall(view []agent.Message, callID string) string {
+	for _, m := range view {
+		if m.Role == agent.RoleTool && m.ToolCallID == callID {
+			return m.Content
+		}
+	}
+	return ""
 }
 
 func containsStr(xs []string, v string) bool {

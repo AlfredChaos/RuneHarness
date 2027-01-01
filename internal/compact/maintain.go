@@ -35,8 +35,8 @@ func (c *Compactor) Maintain(ctx context.Context, view []agent.Message) ([]agent
 	if err != nil {
 		return view, err
 	}
-	if stats.Saved > 0 {
-		view = withAnchorShift(next, stats.Saved)
+	if stats.Changed {
+		view = applyOffload(next, stats)
 		slog.Info("context offloaded", "session", sessionOf(ctx), "saved_tokens", stats.Saved,
 			"offloaded", len(stats.Offloaded), "cleared", len(stats.Cleared),
 			"tokens", Estimate(view, c.cfg.Overhead))
@@ -79,9 +79,9 @@ func (c *Compactor) Prime(ctx context.Context, view []agent.Message) ([]agent.Me
 	if err != nil {
 		return view, err
 	}
-	if stats.Saved > 0 {
+	if stats.Changed {
 		slog.Info("subagent start offloaded", "session", sessionOf(ctx), "saved_tokens", stats.Saved)
-		return withAnchorShift(next, stats.Saved), nil
+		return applyOffload(next, stats), nil
 	}
 	return view, nil
 }
@@ -111,10 +111,19 @@ func (c *Compactor) compact(ctx context.Context, view []agent.Message, reason, e
 	if err != nil {
 		return view, err
 	}
-	if stats.Saved > 0 {
-		view = withAnchorShift(next, stats.Saved)
+	if stats.Changed {
+		view = applyOffload(next, stats)
 	}
 	return c.runSummary(ctx, view, st, reason, extra)
+}
+
+// applyOffload 采用 offload 返回的视图：只要 Changed（view_clear 已落库）就用
+// next，Saved≤0 的短过期结果换索引同样生效；用量锚点只在真省下 token 时前移。
+func applyOffload(next []agent.Message, stats offloadStats) []agent.Message {
+	if stats.Saved > 0 {
+		return withAnchorShift(next, stats.Saved)
+	}
+	return next
 }
 
 // runSummary 执行一次摘要并维护熔断计数：失败 +1，成功清零。失败时返回原视图。

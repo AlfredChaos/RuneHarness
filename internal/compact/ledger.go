@@ -58,12 +58,26 @@ func (c *Compactor) BuildLedger(ctx context.Context, view []agent.Message, stats
 }
 
 // splitSystemMemory 把 system 正文切成 (非记忆 token, 记忆块 token)。
-// 记忆块从第一个 <memory 标签起到正文结尾（BuildBot 把 MemoryBody 拼在 system 末尾）。
+// 只认真正的记忆块起点：行首的 `<memory ` 常驻块或 `<memory-index ` 索引块
+// （BuildBot 把 MemoryBody 原样拼在 system 末尾，Render 的输出从行首标签开始）。
+// 记忆说明段（MemoryGuide）在 MemoryBody 之前、正文里行内提到
+// `<memory-index>/<memory>` 字面量，那属于 system 而不算记忆块。
 func splitSystemMemory(content string) (sys, mem int) {
 	i := -1
-	for _, marker := range []string{"<memory ", "<memory>", "<memory-index"} {
-		if j := strings.Index(content, marker); j >= 0 && (i < 0 || j < i) {
-			i = j
+	for start := 0; start < len(content); {
+		line := content[start:]
+		if end := strings.IndexByte(line, '\n'); end >= 0 {
+			line = line[:end]
+		}
+		if strings.HasPrefix(line, "<memory ") || line == "<memory>" ||
+			strings.HasPrefix(line, "<memory-index ") || line == "<memory-index>" {
+			i = start
+			break
+		}
+		if end := strings.IndexByte(content[start:], '\n'); end >= 0 {
+			start += end + 1
+		} else {
+			break
 		}
 	}
 	if i < 0 {

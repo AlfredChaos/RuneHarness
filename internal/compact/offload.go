@@ -28,7 +28,11 @@ const (
 
 // offloadStats 是一次每轮工具结果治理的流水，写进每轮总账。
 type offloadStats struct {
-	Saved     int      // 估算省下的 token
+	// Changed 表示本轮写了 view_clear（视图已变）。调用方必须采用 offload
+	// 返回的 next，不能按 Saved > 0 判断：短过期结果换成更长的索引时
+	// Saved ≤ 0，但落库的 view_clear 已经生效。
+	Changed   bool
+	Saved     int      // 估算省下的 token（可为负）
 	Offloaded []string // 落 blob 换索引的结果（"callID:tool"）
 	Cleared   []string // 直接清除的结果（"callID:tool"，重复且无信息损失）
 }
@@ -194,6 +198,7 @@ func (c *Compactor) offload(ctx context.Context, view []agent.Message) ([]agent.
 	if len(meta.Results) == 0 && len(meta.Args) == 0 {
 		return view, offloadStats{}, nil
 	}
+	stats.Changed = true
 	row, err := session.ControlRow(agent.KindViewClear, meta)
 	if err != nil {
 		return nil, stats, err
