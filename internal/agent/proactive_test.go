@@ -249,3 +249,128 @@ func (c *cancelDuringChatLLM) Chat(ctx context.Context, history []Message, specs
 	}
 	return c.stub.Chat(ctx, history, specs, p)
 }
+
+// 主动轮点名 compact 必须被硬拒（白名单先于 compact 特判）：模型绕过 schema
+// 请求压缩时 Compactor.Compact 不被调用、不写摘要/session_state；普通轮照旧。
+func TestProactiveTurnRejectsCompactToolCall(t *testing.T) {
+	reg := tools.NewRegistry()
+	llm := &stubLLM{script: []Response{
+		toolCallResp(ToolCall{ID: "1", Name: CompactToolName, Arguments: json.RawMessage(`{}`)}),
+		stopResp("done"),
+	}}
+	comp := &spyCompactor{}
+	a := New(llm, reg, 8)
+	a.Rec = &spyRecorder{}
+	a.Compactor = comp
+	hist, err := a.Run(WithProactiveTurn(context.Background()),
+		[]Message{{Role: RoleUser, Kind: KindMessage, Content: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if comp.compact != 0 || comp.offload != 0 || comp.backfill != 0 || comp.maintain != 0 {
+		t.Fatalf("proactive compact tool call must not touch compactor, got %+v", comp)
+	}
+	foundReject := false
+	for _, m := range hist {
+		if m.Role == RoleTool && m.ToolCallID == "1" {
+			if !m.IsError || !strings.Contains(m.Content, "not allowed in proactive turn") {
+				t.Fatalf("compact call should be rejected as non-whitelisted, got %+v", m)
+			}
+			foundReject = true
+		}
+	}
+	if !foundReject {
+		t.Fatal("missing compact tool result in history")
+	}
+
+	// 普通轮：compact 特判照旧生效，Compactor.Compact 被调用一次。
+	comp2 := &spyCompactor{}
+	llm2 := &stubLLM{script: []Response{
+		toolCallResp(ToolCall{ID: "1", Name: CompactToolName, Arguments: json.RawMessage(`{}`)}),
+		stopResp("done"),
+	}}
+	a2 := New(llm2, reg, 8)
+	a2.Compactor = comp2
+	if _, err := a2.Run(context.Background(),
+		[]Message{{Role: RoleUser, Kind: KindMessage, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	if comp2.compact != 1 {
+		t.Fatalf("normal turn compact call should still compact, compact=%d", comp2.compact)
+	}
+}
+
+// 主动轮中间步（带 tool_calls）的 preamble 文本不落库：先输出"让我先看看
+// 记忆。"再调工具，随后空输出或 LLM 失败时，任何 assistant 消息都不带可见
+// 文本（后续 runner 才能按 silent 记账、不产生半句话）。
+func TestProactiveTurnPreambleTextDroppedWhenEmptyOrFailed(t *testing.T) {
+	preamble := func() Response {
+		return Response{
+			Message: Message{
+				Role:    RoleAssistant,
+				Content: "让我先看看记忆。",
+				ToolCalls: []ToolCall{{ID: "1", Name: "get_current_time",
+					Arguments: json.RawMessage(`{}`)}},
+			},
+			FinishReason: FinishReasonToolCalls,
+		}
+	}
+	cases := []struct {
+		name    string
+		script  []Response
+		wantErr bool
+	}{
+		{"empty_after_tool", []Response{preamble(), stopResp("")}, false},
+		// 脚本耗尽模拟第二次 LLM 调用失败（stubLLM 返回错误）。
+		{"failure_after_tool", []Response{preamble()}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ran := 0
+			reg := tools.NewRegistry(stubTool{
+				spec: tools.Spec{Name: "get_current_time"}, ran: &ran, out: "2027-03-01 15:00",
+			})
+			rec := &spyRecorder{}
+			a := New(&stubLLM{script: tc.script}, reg, 6)
+			a.Rec = rec
+			_, err := a.Run(WithProactiveTurn(context.Background()),
+				[]Message{{Role: RoleUser, Kind: KindMessage, Content: "hi"}})
+			if tc.wantErr && err == nil {
+				t.Fatal("expected turn failure")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected turn failure: %v", err)
+			}
+			if ran != 1 {
+				t.Fatalf("tool should have executed once, ran=%d", ran)
+			}
+			for _, m := range rec.msgs {
+				if m.Role == RoleAssistant && strings.TrimSpace(m.Content) != "" {
+					t.Fatalf("proactive preamble must not be persisted: %+v", rec.msgs)
+				}
+			}
+		})
+	}
+
+	// 对照：主动轮最终消息（stop + 文本）仍然落库，只有中间步 preamble 被清掉。
+	ran := 0
+	reg := tools.NewRegistry(stubTool{
+		spec: tools.Spec{Name: "get_current_time"}, ran: &ran, out: "2027-03-01 15:00",
+	})
+	rec := &spyRecorder{}
+	a := New(&stubLLM{script: []Response{preamble(), stopResp("想问下你复查结果怎么样？")}}, reg, 6)
+	a.Rec = rec
+	if _, err := a.Run(WithProactiveTurn(context.Background()),
+		[]Message{{Role: RoleUser, Kind: KindMessage, Content: "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, m := range rec.msgs {
+		if m.Role == RoleAssistant && strings.TrimSpace(m.Content) != "" {
+			texts = append(texts, m.Content)
+		}
+	}
+	if len(texts) != 1 || texts[0] != "想问下你复查结果怎么样？" {
+		t.Fatalf("only the final message should be visible, got %v", texts)
+	}
+}

@@ -168,3 +168,51 @@ func TestWakeNoteValidation(t *testing.T) {
 		t.Fatal("wake_note must require a chat context")
 	}
 }
+
+// 真实用户轮里 PreChat 注入（todo nag / 压缩提醒）会在真实用户消息之后落成
+// role=user, kind=inject 行：wake_note 必须仍可用，且来源消息 id 取本轮发起
+// 的真实用户消息，而不是最新的 inject 行。
+func TestWakeNoteAllowedWithPreChatInjectionInRealTurn(t *testing.T) {
+	loc := testLocation(t)
+	now := time.Date(2027, 3, 1, 15, 0, 0, 0, loc)
+	sf := newStoreFixture(t, now)
+	realID := sf.addUserMessage("晚点记得问我复查结果", agent.KindMessage)
+	injectID := sf.addInject("[todo nag] 别忘了更新 todo")
+	if injectID <= realID {
+		t.Fatalf("inject row id %d should be after real user msg %d", injectID, realID)
+	}
+	tool := NoteTool{S: sf.w, Limits: DefaultLimits(), Now: func() time.Time { return now }}
+	if _, err := tool.Run(sf.wakeCtx(), toolArgs(t, map[string]any{
+		"reason": "想问问她复查结果", "not_before": "2027-03-01 18:00",
+	})); err != nil {
+		t.Fatalf("wake_note must work on real user turn with PreChat injection: %v", err)
+	}
+	due, err := sf.w.DueIntents(context.Background(), time.Date(2027, 3, 1, 18, 30, 0, 0, loc))
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due = %+v, %v", due, err)
+	}
+	if due[0].SourceMsgID != realID {
+		t.Fatalf("source msg id = %d, want initiator real user msg %d (not inject %d)",
+			due[0].SourceMsgID, realID, injectID)
+	}
+}
+
+// 注入触发的轮次（真实用户轮已收尾，新轮由 inject 发起：cron / 主动轮 /
+// 后台任务）必须拒绝，即使会话里存在更早的真实用户消息。
+func TestWakeNoteRejectedOnInjectInitiatedTurnAfterRealTurn(t *testing.T) {
+	loc := testLocation(t)
+	now := time.Date(2027, 3, 1, 15, 0, 0, 0, loc)
+	sf := newStoreFixture(t, now)
+	sf.addUserMessage("上一轮真实消息", agent.KindMessage)
+	sf.addUserMessage("[定时任务] 提醒她喝水", agent.KindInject)
+	tool := NoteTool{S: sf.w, Limits: DefaultLimits(), Now: func() time.Time { return now }}
+	_, err := tool.Run(sf.wakeCtx(), toolArgs(t, map[string]any{
+		"reason": "x", "not_before": "2027-03-01 18:00",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "real user turns") {
+		t.Fatalf("wake_note on inject-initiated turn = %v, want real-user-turn rejection", err)
+	}
+	if due, _ := sf.w.DueIntents(context.Background(), time.Date(2027, 3, 1, 18, 30, 0, 0, loc)); len(due) != 0 {
+		t.Fatalf("rejected call must not create intents: %+v", due)
+	}
+}

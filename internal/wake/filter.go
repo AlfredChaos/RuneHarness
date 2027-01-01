@@ -163,6 +163,8 @@ const (
 	ReasonBackoff      = "backoff"
 	ReasonMinGap       = "min_gap"
 	ReasonGateDailyCap = "gate_daily_cap"
+	// ReasonDeliveryStale 是清扫发现 delivering 超过宽限期（投递进程崩溃）的原因。
+	ReasonDeliveryStale = "delivery_stale"
 )
 
 // Check 按 §4.2 顺序执行纯代码硬过滤（0 token）。通过返回 ("", true)；

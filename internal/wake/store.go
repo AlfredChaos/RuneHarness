@@ -24,11 +24,12 @@ import (
 type State string
 
 const (
-	StatePending State = "pending" // 等待到期（评估器只看这个状态）
-	StateQueued  State = "queued"  // 已被某个进程原子认领、事件在队列里
-	StateDone    State = "done"    // 完整轮已跑完（sent 或 silent）
-	StateSkipped State = "skipped" // gate 判 SKIP（或 gate 异常按 SKIP）
-	StateDropped State = "dropped" // 硬过滤终止（过期/静音/投递前复查失败等）
+	StatePending    State = "pending"    // 等待到期（评估器只看这个状态）
+	StateQueued     State = "queued"     // 已被某个进程原子认领、事件在队列里
+	StateDelivering State = "delivering" // 已通过投递前复查、完整轮在跑（清扫不碰）
+	StateDone       State = "done"       // 完整轮已跑完（sent 或 silent）
+	StateSkipped    State = "skipped"    // gate 判 SKIP（或 gate 异常按 SKIP）
+	StateDropped    State = "dropped"    // 硬过滤终止（过期/静音/投递前复查失败等）
 )
 
 // ErrNotFound 表示目标 wake intent 不存在。
@@ -292,27 +293,68 @@ func (s *Store) ClaimIntent(ctx context.Context, id string, now time.Time) (bool
 	return n == 1, nil
 }
 
-// SetIntentState 覆盖写意图状态（投递侧收尾用）。
-func (s *Store) SetIntentState(ctx context.Context, id string, st State, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = ?, updated_at = ? WHERE id = ?`,
-		string(st), now.UnixMilli(), id)
-	return err
+// MarkDelivering 在完整轮提交前把意图从 queued 推进到 delivering，返回是否
+// 推进成功。期间若已被 SweepQueuedExpired（过期清理）终结，推进失败，调用
+// 方必须放弃投递（不提交完整轮）：这保证在途投递不会被清理路径写成
+// "dropped(expired)"，随后又被投递侧翻成 done 的矛盾审计。
+func (s *Store) MarkDelivering(ctx context.Context, id string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = 'delivering', updated_at = ?
+		WHERE id = ? AND state = 'queued'`, now.UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
-// SweepQueuedExpired 把"认领后进程崩溃/事件丢失、且已过期"的 queued 意图
-// 直接标 dropped 并逐条写 wake_log（审计链完整）——过期即弃，不补发。
-// pending 的过期意图由评估器逐条记录。
+// SetIntentState 把意图从非终结态（pending/queued/delivering）推进到目标态；
+// 已经终结（done/skipped/dropped）的行不会被覆盖——清理与在途投递/评估
+// 竞争时，先落定的一方赢，状态与审计日志不会被翻转。返回是否实际更新。
+func (s *Store) SetIntentState(ctx context.Context, id string, st State, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = ?, updated_at = ?
+		WHERE id = ? AND state IN ('pending', 'queued', 'delivering')`,
+		string(st), now.UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// deliveringStaleGrace 是 delivering 状态的宽限期：完整轮最多跑 TurnWait
+// （默认 2 分钟）+ 收尾；超过它仍是 delivering 说明投递进程中途崩溃，可以
+// 安全清扫（远大于正常投递时长，在途投递不会被误伤）。
+const deliveringStaleGrace = 10 * time.Minute
+
+// SweepQueuedExpired 清扫两类遗留意图并逐条写 wake_log（审计链完整）：
+//   - queued 且已过期：认领后进程崩溃/事件丢失（过期即弃，不补发）；
+//   - delivering 且超过宽限期 deliveringStaleGrace：投递中途进程崩溃。
+//
+// 在途投递（delivering 且在宽限期内）不会被触碰。pending 的过期意图由
+// 评估器逐条记录。状态更新带守卫，重复清扫或与收尾竞争时只有一个赢家。
 func (s *Store) SweepQueuedExpired(ctx context.Context, now time.Time) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, chat_id FROM wake_intents
-		WHERE state = 'queued' AND expires_at <= ?`, now.UnixMilli())
+	at := now.UnixMilli()
+	staleCutoff := now.Add(-deliveringStaleGrace).UnixMilli()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, chat_id, state, expires_at FROM wake_intents
+		WHERE (state = 'queued' AND expires_at <= ?)
+		   OR (state = 'delivering' AND updated_at <= ?)`, at, staleCutoff)
 	if err != nil {
 		return err
 	}
-	type expired struct{ id, tenant, chat string }
-	var victims []expired
+	type victim struct {
+		id, tenant, chat, state string
+		expiresAt               int64
+	}
+	var victims []victim
 	for rows.Next() {
-		var v expired
-		if err := rows.Scan(&v.id, &v.tenant, &v.chat); err != nil {
+		var v victim
+		if err := rows.Scan(&v.id, &v.tenant, &v.chat, &v.state, &v.expiresAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -331,10 +373,15 @@ func (s *Store) SweepQueuedExpired(ctx context.Context, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	at := now.UnixMilli()
 	for _, v := range victims {
-		res, err := tx.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
-			WHERE id = ? AND state = 'queued'`, at, v.id)
+		var res sql.Result
+		if v.state == string(StateQueued) {
+			res, err = tx.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
+				WHERE id = ? AND state = 'queued' AND expires_at <= ?`, at, v.id, at)
+		} else {
+			res, err = tx.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
+				WHERE id = ? AND state = 'delivering' AND updated_at <= ?`, at, v.id, staleCutoff)
+		}
 		if err != nil {
 			return err
 		}
@@ -345,10 +392,16 @@ func (s *Store) SweepQueuedExpired(ctx context.Context, now time.Time) error {
 		if n != 1 {
 			continue // 另一路径已改状态/已记日志：不重复记
 		}
+		reason := ReasonExpired
+		if v.expiresAt > at {
+			// delivering 中途崩溃、但意图本身还没过期：不是过期弃置，是
+			// 投递遗留，单独记原因。
+			reason = ReasonDeliveryStale
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO wake_log
 			(at, tenant_id, chat_id, intent_id, source, stage, hard_filter_reason, outcome)
 			VALUES (?,?,?,?,?,?,?,?)`,
-			at, v.tenant, v.chat, v.id, "wake", StageDelivery, ReasonExpired, OutcomeDropped); err != nil {
+			at, v.tenant, v.chat, v.id, "wake", StageDelivery, reason, OutcomeDropped); err != nil {
 			return err
 		}
 	}
@@ -491,10 +544,27 @@ func (s *Store) SentSince(ctx context.Context, tenant, chatID string, since time
 
 // GateCallsSince 返回 since 之后 gate 实际被调用过的次数（每日 4 次上限）。
 func (s *Store) GateCallsSince(ctx context.Context, tenant, chatID string, since time.Time) (int, error) {
+	return s.gateCallsSince(ctx, tenant, chatID, since, "")
+}
+
+// GateCallsSinceExcept 同 GateCallsSince，但排除指定意图自己的 gate 记录。
+// 投递侧复查要数的是"其它候选花掉的 gate 次数"：本次候选的 gate 刚完成
+// 并已落日志，若把自己算进每日上限，当日最后一次允许的 GO（以及上限配成
+// 1 时的任何 GO）会在投递前复查被 gate_daily_cap 误杀。
+func (s *Store) GateCallsSinceExcept(ctx context.Context, tenant, chatID string, since time.Time, excludeIntentID string) (int, error) {
+	return s.gateCallsSince(ctx, tenant, chatID, since, excludeIntentID)
+}
+
+func (s *Store) gateCallsSince(ctx context.Context, tenant, chatID string, since time.Time, excludeIntentID string) (int, error) {
+	q := `SELECT COUNT(*) FROM wake_log
+		WHERE tenant_id = ? AND chat_id = ? AND stage = 'gate' AND at >= ?`
+	args := []any{tenant, chatID, since.UnixMilli()}
+	if excludeIntentID != "" {
+		q += ` AND intent_id != ?`
+		args = append(args, excludeIntentID)
+	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM wake_log
-		WHERE tenant_id = ? AND chat_id = ? AND stage = 'gate' AND at >= ?`,
-		tenant, chatID, since.UnixMilli()).Scan(&n)
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&n)
 	return n, err
 }
 
@@ -517,20 +587,35 @@ func (s *Store) LastRealUserMessage(ctx context.Context, sessionID string) (time
 	return time.UnixMilli(at), nil
 }
 
-// SourceMessage 返回会话最新一条 user 行的 (id, kind)：wake_note 用它校验
+// SourceMessage 返回发起当前轮的 user 消息 (id, kind)：wake_note 用它校验
 // 当前是真实用户轮（kind='msg'），并把来源消息 id 从服务端取走。
+//
+// 判定看"本轮发起行"而不是"最新 user 行"：PreChat 注入（todo nag、压缩
+// 提醒）会在真实用户消息之后落成 role=user, kind='inject' 行，看最新 user
+// 行会把真实用户轮误拒。轮次边界是 turn_end 控制行（runner slot 每轮收尾
+// 写入）：最后一条 turn_end 之后最早出现的 user 行就是本轮发起消息——它是
+// 'msg' 才是真实用户轮，是 'inject' 则是 cron/主动轮/后台任务触发的轮次。
 func (s *Store) SourceMessage(ctx context.Context, sessionID string) (int64, string, error) {
 	if sessionID == "" {
 		return 0, "", errors.New("wake: no session in context")
 	}
+	var lastEnd int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM messages
+		WHERE session_id = ? AND kind = 'turn_end'`, sessionID).Scan(&lastEnd); err != nil {
+		return 0, "", err
+	}
 	var id int64
 	var kind string
 	err := s.db.QueryRowContext(ctx, `SELECT id, kind FROM messages
-		WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1`, sessionID).Scan(&id, &kind)
+		WHERE session_id = ? AND id > ? AND role = 'user' AND kind IN ('msg', 'inject')
+		ORDER BY id ASC LIMIT 1`, sessionID, lastEnd).Scan(&id, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", errors.New("wake: no user message in session")
+		return 0, "", errors.New("wake: no user message in current turn")
 	}
-	return id, kind, err
+	if err != nil {
+		return 0, "", err
+	}
+	return id, kind, nil
 }
 
 // newIntentID 生成 8 位十六进制意图 id（与 cron 任务 id 同形态）。

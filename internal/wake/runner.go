@@ -138,7 +138,7 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	})
 	if gerr != nil {
 		// 异常按 SKIP（宁可不说）：不跑完整轮、不落任何消息。
-		if err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
+		if _, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
 			slog.Warn("wake: mark skipped failed", "intent", it.ID, "err", err)
 		}
 		r.log(ctx, LogEntry{
@@ -151,7 +151,7 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	}
 	outcome := ""
 	if !dec.Go {
-		if err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
+		if _, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
 			slog.Warn("wake: mark skipped failed", "intent", it.ID, "err", err)
 		}
 		outcome = OutcomeSkipped
@@ -196,6 +196,27 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 		r.drop(ctx, it, now, reason)
 		return nil
 	}
+	// 认领投递权（queued → delivering）：在途投递不能再被 SweepQueuedExpired
+	// 当作崩溃遗留清掉，避免"消息已送出却记 dropped(expired)"的矛盾审计。
+	claimed, err := r.store.MarkDelivering(ctx, it.ID, now)
+	if err != nil {
+		slog.Warn("wake: mark delivering failed", "intent", it.ID, "err", err)
+		r.drop(ctx, it, now, "recheck_error")
+		return nil
+	}
+	if !claimed {
+		// 复查与认领之间被其它路径终结（如清理已写 dropped 日志）：不投递、
+		// 不重复记日志。
+		slog.Info("wake: intent finalized before delivery claim", "intent", it.ID)
+		return nil
+	}
+	// 完整轮等待上限：安静时段在窗口内开始时截到边界之前，避免 22:59 通过
+	// 的候选把消息拖进安静时段落库；离边界不足安全余量则本轮不开口。
+	wait, ok := r.turnWaitFor(ctx, it, now)
+	if !ok {
+		r.drop(ctx, it, now, ReasonQuietHours)
+		return nil
+	}
 
 	// 跑完整轮（提交隐藏 prompt；slot 按 Proactive 收窄工具面、抑制空/失败
 	// 输出并跳过命名）。
@@ -211,7 +232,7 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 		r.drop(ctx, it, now, ReasonChatBusy)
 		return nil
 	}
-	if err := r.waitTurn(ctx, key, sid, beforeView); err != nil {
+	if err := r.waitTurn(ctx, key, sid, beforeView, wait); err != nil {
 		// 超时/取消：撤销仍在跑的主动轮（只撤主动轮，不误伤用户轮），等它
 		// 落定（有界）后再按实际产出记账——超时前已经写出可见消息的情况
 		// 必须计 sent 配额与退避，不能记成 silent。
@@ -236,8 +257,11 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 			slog.Warn("wake: update backoff failed", "intent", it.ID, "err", err)
 		}
 	}
-	if err := r.store.SetIntentState(ctx, it.ID, StateDone, now); err != nil {
+	if updated, err := r.store.SetIntentState(ctx, it.ID, StateDone, now); err != nil {
 		slog.Warn("wake: mark done failed", "intent", it.ID, "err", err)
+	} else if !updated {
+		// 已被其它路径终结（清扫/清理）：不翻转终结态，只记告警。
+		slog.Warn("wake: intent already finalized before done", "intent", it.ID)
 	}
 	r.log(ctx, LogEntry{
 		At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
@@ -266,7 +290,10 @@ func (r *Runner) check(ctx context.Context, it Intent, now time.Time) (bool, str
 	if err != nil {
 		return false, "", err
 	}
-	gateCalls, err := r.store.GateCallsSince(ctx, it.TenantID, it.ChatID, dayStart)
+	// 排除当前意图自己的 gate 记录：投递前复查看的是"其它候选已花掉的
+	// gate 次数"。本次 gate 刚完成并已落日志，把自己算进去会让当日最后
+	// 一次允许的 GO（以及 gate 上限 = 1 时的任何 GO）被误杀。
+	gateCalls, err := r.store.GateCallsSinceExcept(ctx, it.TenantID, it.ChatID, dayStart, it.ID)
 	if err != nil {
 		return false, "", err
 	}
@@ -284,8 +311,12 @@ func (r *Runner) check(ctx context.Context, it Intent, now time.Time) (bool, str
 }
 
 func (r *Runner) drop(ctx context.Context, it Intent, now time.Time, reason string) {
-	if err := r.store.SetIntentState(ctx, it.ID, StateDropped, now); err != nil {
+	if updated, err := r.store.SetIntentState(ctx, it.ID, StateDropped, now); err != nil {
 		slog.Warn("wake: mark dropped failed", "intent", it.ID, "err", err)
+	} else if !updated {
+		// 已被其它路径终结（清扫/评估）：不重复记 drop 审计，避免矛盾日志。
+		slog.Info("wake: intent already finalized, drop skipped", "intent", it.ID, "reason", reason)
+		return
 	}
 	r.log(ctx, LogEntry{
 		At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
@@ -490,22 +521,45 @@ func sanitizeGateLogText(s string, msgs []agent.Message) string {
 }
 
 // overlapsMessages 报告 text 与任一对话消息是否共享 n 个字符的连续片段。
+// 短消息（少于 n 字，如"在吗"）建不出 n-gram，按整串与文本互相包含判定；
+// text 自身不足 n 字时同样与消息做整串包含匹配。单字消息/单字文本（少于
+// 2 字）太容易误伤，不参与匹配。
 func overlapsMessages(text string, msgs []agent.Message, n int) bool {
+	const minRunes = 2
 	tr := []rune(text)
-	if len(tr) < n {
+	if len(tr) < minRunes {
 		return false
 	}
+	textStr := string(tr)
 	grams := make(map[string]bool)
 	for _, m := range msgs {
 		if m.Role != agent.RoleUser && m.Role != agent.RoleAssistant {
 			continue
 		}
-		mr := []rune(strings.TrimSpace(m.Content))
+		content := strings.TrimSpace(m.Content)
+		mr := []rune(content)
+		if len(mr) < minRunes {
+			continue
+		}
+		if len(mr) < n {
+			// 短消息：按整串与文本互相包含判定。
+			if strings.Contains(textStr, content) {
+				return true
+			}
+			continue
+		}
+		if len(tr) < n {
+			// 文本太短建不出 n-gram：整串与消息做包含匹配。
+			if strings.Contains(content, textStr) {
+				return true
+			}
+			continue
+		}
 		for i := 0; i+n <= len(mr); i++ {
 			grams[string(mr[i:i+n])] = true
 		}
 	}
-	if len(grams) == 0 {
+	if len(tr) < n || len(grams) == 0 {
 		return false
 	}
 	for i := 0; i+n <= len(tr); i++ {
@@ -516,9 +570,54 @@ func overlapsMessages(text string, msgs []agent.Message, n int) bool {
 	return false
 }
 
+// quietBoundaryMargin 是安静时段边界前的安全余量：完整轮等待上限截到
+// 边界前这么久，保证超时撤销先于安静时段开始生效。
+const quietBoundaryMargin = time.Second
+
+// turnWaitFor 返回完整轮的等待上限：默认 TurnWait；若安静时段在窗口内
+// 开始，则截断到安静时段开始之前（留 quietBoundaryMargin）。22:59 通过
+// 的候选因此不会把消息拖到 23:01 才落库（安静时段内送达）。返回 ok=false
+// 表示离安静时段起点已不足余量，本轮不应开口（调用方按 quiet_hours 丢弃）。
+func (r *Runner) turnWaitFor(ctx context.Context, it Intent, now time.Time) (time.Duration, bool) {
+	wait := r.cfg.TurnWait
+	settings, err := r.store.Settings(ctx, it.TenantID, it.ChatID)
+	if err != nil {
+		return wait, true
+	}
+	lim := r.limits.Resolve(settings)
+	loc := locationOf(settings.TZ, lim.TZ)
+	start := nextQuietStart(now, lim.QuietStart, lim.QuietEnd, loc)
+	if start.IsZero() {
+		return wait, true
+	}
+	until := start.Sub(now) - quietBoundaryMargin
+	if until >= wait {
+		return wait, true
+	}
+	if until <= 0 {
+		return 0, false
+	}
+	return until, true
+}
+
+// nextQuietStart 返回 now 之后（严格晚于 now）的下一个安静时段起点；
+// 安静时段未配置/非法/起止相同返回零值。
+func nextQuietStart(now time.Time, start, end string, loc *time.Location) time.Time {
+	s, e := parseHHMM(start), parseHHMM(end)
+	if s < 0 || e < 0 || s == e {
+		return time.Time{}
+	}
+	t := now.In(loc)
+	cand := time.Date(t.Year(), t.Month(), t.Day(), s/60, s%60, 0, 0, loc)
+	if !cand.After(t) {
+		cand = time.Date(t.Year(), t.Month(), t.Day()+1, s/60, s%60, 0, 0, loc)
+	}
+	return cand
+}
+
 // waitTurn 等这一轮跑完（槽位从忙转闲且历史增长/已有输出），超时返回错误。
-func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, before int) error {
-	deadline := time.Now().Add(r.cfg.TurnWait)
+func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, before int, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
 	seenBusy := false
 	for {
 		active := r.mgr.Active(ctx, key)
@@ -529,7 +628,7 @@ func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, b
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("wake: turn on %s did not finish within %s", key, r.cfg.TurnWait)
+			return fmt.Errorf("wake: turn on %s did not finish within %s", key.ChatID, wait)
 		}
 		select {
 		case <-ctx.Done():

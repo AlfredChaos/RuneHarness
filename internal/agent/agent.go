@@ -382,6 +382,12 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" {
 				return history, nil
 			}
+			// 中间步（带 tool_calls）的 preamble 文本不落库：主动轮只允许最终
+			// 那一条消息可见。模型常先吐"让我先看看记忆。"再调工具；若落库，
+			// 随后空输出/失败时用户只看到半句话，runner 还会它记成 sent。
+			if len(msg.ToolCalls) > 0 && strings.TrimSpace(msg.Content) != "" {
+				msg.Content = ""
+			}
 		}
 		// 本批执行用原始参数（截断后的索引参数不可执行）；落库与后续发送形态
 		// 用源头截断后的参数。
@@ -467,7 +473,10 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				results = append(results, Message{Role: RoleTool, ToolCallID: tc.ID, Content: reject, IsError: true})
 				continue
 			}
-			if tc.Name == CompactToolName && a.Compactor != nil {
+			// 主动轮把 compact 也按非白名单拒绝：白名单判定在更下方，若不
+			// 提前挡住，模型凭空点名 compact 会绕过白名单走 compactByModel
+			// 触发压缩写入（摘要/session_state 改写）。
+			if !proactive && tc.Name == CompactToolName && a.Compactor != nil {
 				if compactCall == nil {
 					compactCall = &execCalls[i]
 					continue

@@ -152,7 +152,7 @@ func (e *Evaluator) noteFilter(ctx context.Context, it Intent, now time.Time, re
 	outcome := OutcomeDeferred
 	if terminal {
 		outcome = OutcomeDropped
-		if err := e.store.SetIntentState(ctx, it.ID, StateDropped, now); err != nil {
+		if _, err := e.store.SetIntentState(ctx, it.ID, StateDropped, now); err != nil {
 			slog.Warn("wake: drop intent failed", "intent", it.ID, "err", err)
 		}
 	}

@@ -106,19 +106,63 @@ func (f *storeFixture) setLastUserAt(sid string, at time.Time) {
 }
 
 // addUserMessage 往会话追加一条 user 行并返回行 id；kind 为空表示真实用户
-// 消息（DB 存 'msg'），KindInject 模拟 cron/主动轮注入行。
+// 消息（DB 存 'msg'），KindInject 模拟 cron/主动轮注入行。追加前先给上一个
+// 未收尾的轮次写 turn_end 控制行（与 runner slot 每轮收尾一致），这样新
+// user 行才是"本轮发起消息"。
 func (f *storeFixture) addUserMessage(content string, kind agent.Kind) int64 {
 	f.t.Helper()
-	ctx := scope.WithSession(scope.WithScope(context.Background(), scope.Scope{
-		TenantID: testTenant, Workspace: testWS, SubjectID: testSubject, ChatID: testChat,
-	}), f.sid)
-	id, err := f.sess.Append(ctx, agent.Message{
+	f.closeOpenTurn()
+	id, err := f.sess.Append(f.scopeCtx(), agent.Message{
 		Role: agent.RoleUser, Kind: kind, Content: content, Channel: testChannel,
 	})
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	return id
+}
+
+// addInject 往当前轮追加一条 PreChat 注入行（role=user, kind=inject），不
+// 结束当前轮——模拟 todo nag / 压缩提醒在真实用户消息之后落库。
+func (f *storeFixture) addInject(content string) int64 {
+	f.t.Helper()
+	id, err := f.sess.Append(f.scopeCtx(), agent.Message{
+		Role: agent.RoleUser, Kind: agent.KindInject, Content: content, Channel: testChannel,
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+// scopeCtx 是带会话 scope 的落库上下文（fixture 专用）。
+func (f *storeFixture) scopeCtx() context.Context {
+	return scope.WithSession(scope.WithScope(context.Background(), scope.Scope{
+		TenantID: testTenant, Workspace: testWS, SubjectID: testSubject, ChatID: testChat,
+	}), f.sid)
+}
+
+// closeOpenTurn 若最后一条 turn_end 之后已有 user 行（存在未收尾的轮次），
+// 追加一条 turn_end 控制行把它收尾（与 slot.finishTurn 的落库形态一致）。
+func (f *storeFixture) closeOpenTurn() {
+	f.t.Helper()
+	var lastEnd, open int64
+	if err := f.w.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM messages
+		WHERE session_id = ? AND kind = 'turn_end'`, f.sid).Scan(&lastEnd); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.w.db.QueryRow(`SELECT COUNT(*) FROM messages
+		WHERE session_id = ? AND id > ? AND role = 'user' AND kind IN ('msg', 'inject')`,
+		f.sid, lastEnd).Scan(&open); err != nil {
+		f.t.Fatal(err)
+	}
+	if open == 0 {
+		return
+	}
+	if _, err := f.sess.Append(f.scopeCtx(), agent.Message{
+		Kind: agent.KindTurnEnd, Content: `{"status":"completed"}`,
+	}); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *storeFixture) intent(notBefore, expires time.Time) Intent {
