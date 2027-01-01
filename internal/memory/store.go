@@ -35,6 +35,8 @@ type Row struct {
 	UpdatedAt     time.Time
 	InvalidAt     time.Time // 非零 = 已软失效（forget/supersede），行保留供 history 追溯
 	InvalidReason string    // 失效原因
+	ValidFrom     time.Time // 事实生效时刻（取源消息时间，不让 LLM 猜）；零值 = 未知/历史数据
+	Supersedes    string    // 本条取代的旧条目名；空 = 未取代其他条目
 	// 使用与复验信号（issue #19）：注入/read 记 last_accessed，memory read
 	// 命中累加 read_count；复验 pass 记 last_verified。
 	LastAccessed time.Time
@@ -59,6 +61,9 @@ type Header struct {
 	ReadCount    int
 	LastVerified time.Time
 	Related      []string // 关联记忆名（轻链：索引行与 read 末尾渲染为「相关：…」）
+	ValidFrom    time.Time
+	Chronicle    bool   // 编年型类型：索引行给「编年 · 最新 YYYY-MM-DD」
+	LatestDate   string // 编年型正文里的最新事件日期（YYYY-MM-DD，可空）
 }
 
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。
@@ -85,9 +90,13 @@ type Op struct {
 	Related     []string `json:"related"`
 	Target      string   `json:"target"`        // merge-into 的目标名
 	Reason      string   `json:"reason"`        // supersede/merge-into 必填
+	Supersedes  string   `json:"supersedes"`    // 新条取代的旧条目名（不同名更替）；同名覆盖留空
 	SourceMsgID int64    `json:"-"`             // 来源消息 id；由 dream 批次注入，模型不可指定
 	SourceSess  string   `json:"-"`             // 来源会话 id；跨会话合并批次按 src 标签解析后回填
 	SourceTag   string   `json:"src,omitempty"` // 合并批次里模型标的会话标号，解析后清空
+	// ValidFrom 是事实生效时刻：取源消息时间，由 dream/装配层注入，
+	// 模型不可指定（json:"-"）。零值由 ApplyOps 回落为写入时刻。
+	ValidFrom time.Time `json:"-"`
 }
 
 // Stats 是一次 dream 的统计结果。
@@ -110,6 +119,8 @@ type Store interface {
 	List(ctx context.Context) ([]Header, error)
 	// Get 按名取一条记忆；不存在返回 ErrNotFound。
 	Get(ctx context.Context, name string) (Row, error)
+	// SupersededBy 返回把 name 取代为现行版本的记忆名；没有返回 ""。
+	SupersededBy(ctx context.Context, name string) (string, error)
 	// BodiesOf 返回指定类型的完整记忆行；types 为空返回全部。
 	BodiesOf(ctx context.Context, types []string) ([]Row, error)
 	// About 返回实体标签含 entity 的记忆行。

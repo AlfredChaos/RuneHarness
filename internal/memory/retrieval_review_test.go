@@ -73,7 +73,7 @@ func TestReadPageBudgetMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := renderReadPage(tc.row, tc.offset)
+			out, err := renderReadPage(tc.row, tc.offset, false, "")
 			if tc.wantError {
 				if err == nil {
 					t.Fatalf("want error, got %q", out)
@@ -105,11 +105,11 @@ func TestReadPageWalkAllPagesWithHugeRelated(t *testing.T) {
 		Body: body, Related: hugeRelated()}
 	offset := 0
 	var got strings.Builder
-	const head = "[project] long — 长正文\n\n"
+	head := readHeader(row, false, body)
 	last := ""
 	pages := 0
 	for pages < 10 {
-		out, err := renderReadPage(row, offset)
+		out, err := renderReadPage(row, offset, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -150,15 +150,16 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		if !ok || injected[name] {
 			continue
 		}
-		if l0Bytes+len(r.Body) > cfg.MaxL0Bytes {
+		body := m.bodyText(r)
+		if l0Bytes+len(body) > cfg.MaxL0Bytes {
 			skipFill[r.Name] = true
 			addDropped(r.Name)
 			continue
 		}
-		l0Blocks = append(l0Blocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		l0Blocks = append(l0Blocks, bodyBlock{name: r.Name, typ: r.Type, body: body})
 		injected[r.Name] = true
 		injectedOrder = append(injectedOrder, r.Name)
-		l0Bytes += len(r.Body)
+		l0Bytes += len(body)
 	}
 
 	// ── L1 pinned ──
@@ -174,7 +175,7 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		if injected[r.Name] {
 			break
 		}
-		body := r.Body
+		body := m.bodyText(r)
 		limit := min(cfg.ProfileMaxBytes, cfg.MaxPinnedBytes)
 		if len(body) > limit {
 			slog.Warn("memory: profile entry clipped", "name", r.Name,
@@ -193,20 +194,21 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		if !ok || injected[r.Name] {
 			continue
 		}
-		if pe.MaxBytes > 0 && len(r.Body) > pe.MaxBytes {
+		body := m.bodyText(r)
+		if pe.MaxBytes > 0 && len(body) > pe.MaxBytes {
 			skipFill[r.Name] = true
 			addDropped(r.Name)
 			continue
 		}
-		if pinnedBytes+len(r.Body) > cfg.MaxPinnedBytes {
+		if pinnedBytes+len(body) > cfg.MaxPinnedBytes {
 			skipFill[r.Name] = true
 			addDropped(r.Name)
 			continue
 		}
-		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: body})
 		injected[r.Name] = true
 		injectedOrder = append(injectedOrder, r.Name)
-		pinnedBytes += len(r.Body)
+		pinnedBytes += len(body)
 	}
 	// 其余常驻类型条目按 tier → 使用信号（read_count / last_accessed）→
 	// updated_at 倒序填 L1；装不下跳过并记 dropped。
@@ -226,14 +228,15 @@ func (m *Memory) renderInject(ctx context.Context) (Rendered, error) {
 		if !ok {
 			continue
 		}
-		if pinnedBytes+len(r.Body) > cfg.MaxPinnedBytes {
+		body := m.bodyText(r)
+		if pinnedBytes+len(body) > cfg.MaxPinnedBytes {
 			addDropped(h.Name)
 			continue
 		}
-		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: r.Body})
+		pinnedBlocks = append(pinnedBlocks, bodyBlock{name: r.Name, typ: r.Type, body: body})
 		injected[r.Name] = true
 		injectedOrder = append(injectedOrder, r.Name)
-		pinnedBytes += len(r.Body)
+		pinnedBytes += len(body)
 	}
 
 	// ── L2 索引：其余条目（L0/L1 已注入的不再重复） ──
@@ -322,12 +325,22 @@ func renderIndex(heads []Header, maxBytes int) (string, []string, int) {
 }
 
 // indexLine 渲染一行 L2 索引：类型 + 名字 + 一句 hook（descr）+ 大小 +
-// 更新日期 + stale 标记（超过 30 天未更新）+ 相关链接 + read 指引
-// （模型不必猜正文怎么取）。
+// 现行/编年状态与日期（状态型「现行 · YYYY-MM-DD 起」取 valid_from，编年型
+// 「编年 · 最新 YYYY-MM-DD」取正文最新事件日期）+ stale 标记 + 相关链接 +
+// read 指引。只有现行条目进索引——冲突的旧版只在 history 出现。
 func indexLine(h Header, now time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "- [%s] %s — %s · %s · %s",
-		h.Type, h.Name, h.Descr, formatBytes(h.SizeBytes), h.UpdatedAt.Format("01-02"))
+	fmt.Fprintf(&b, "- [%s] %s — %s · %s · ",
+		h.Type, h.Name, h.Descr, formatBytes(h.SizeBytes))
+	if h.Chronicle {
+		latest := h.LatestDate
+		if latest == "" {
+			latest = dateOrUnknown(effectiveValidFrom(h.ValidFrom, h.UpdatedAt))
+		}
+		b.WriteString("编年 · 最新 " + latest)
+	} else {
+		b.WriteString("现行 · " + dateOrUnknown(effectiveValidFrom(h.ValidFrom, h.UpdatedAt)) + " 起")
+	}
 	if isStale(h.UpdatedAt, now) {
 		b.WriteString(" · stale")
 	}

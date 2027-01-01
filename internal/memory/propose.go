@@ -241,17 +241,13 @@ func (m *Memory) apply(ctx context.Context, p Op, d Decision, target string) (Ve
 		p.Kind = "update"
 		ops = []Op{p}
 	case DecisionSupersede:
-		if target == "" || target == p.Name {
-			p.Kind = "supersede"
-			ops = []Op{p}
-		} else {
-			next := p
-			next.Kind = "supersede"
-			next.Reason = "supersedes " + target + ": " + p.Reason
-			old := Op{Kind: "invalidate", Name: target,
-				Reason: "superseded by " + p.Name + ": " + p.Reason}
-			ops = []Op{next, old}
+		p.Kind = "supersede"
+		if target != "" && target != p.Name {
+			// 不同名更替：supersedes 指向旧条，ApplyOps 在同一事务里写新条 +
+			// 软失效旧条（旧条 invalidate 流水与 "superseded by <新名>" 理由）。
+			p.Supersedes = target
 		}
+		ops = []Op{p}
 	}
 	if err := m.store.ApplyOps(ctx, ops, sc.SessionID); err != nil {
 		return Verdict{}, err

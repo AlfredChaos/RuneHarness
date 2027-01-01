@@ -15,7 +15,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 4
+const schemaVersion = 5
 
 // ErrNotFound 表示目标记忆不存在。
 var ErrNotFound = errors.New("memory: not found")
@@ -133,6 +133,17 @@ func (s *store) migrate() error {
 			return err
 		}
 	}
+	// v5：时效与因果（issue #20）。valid_from 是事实生效时刻（取源消息时间，
+	// 不让 LLM 猜）；supersedes 是本条取代的旧条目名。invalid_at（0=现行）在
+	// v3 已加，旧版失效时间与取代关系由此可查。
+	for _, c := range [][3]string{
+		{"memories", "valid_from", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "supersedes", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := addColumnIfMissing(tx, c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS memory_verify (
 			id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,7 +215,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), related, updated_at,
-		        last_accessed, read_count, last_verified FROM memories
+		        last_accessed, read_count, last_verified, valid_from, body FROM memories
 		 WHERE tenant_id=? AND space=? AND invalid_at=0 ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
 		return nil, err
@@ -213,15 +224,20 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	var out []Header
 	for rows.Next() {
 		var h Header
-		var rels string
-		var at, la, lv int64
+		var rels, body string
+		var at, la, lv, vf int64
 		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &rels, &at,
-			&la, &h.ReadCount, &lv); err != nil {
+			&la, &h.ReadCount, &lv, &vf, &body); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(rels), &h.Related)
 		h.UpdatedAt = time.Unix(at, 0)
 		h.LastAccessed, h.LastVerified = unixTime(la), unixTime(lv)
+		h.ValidFrom = unixTime(vf)
+		h.Chronicle = s.prof.IsChronicle(h.Type)
+		if h.Chronicle {
+			h.LatestDate = latestChronicleDate(body)
+		}
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -235,15 +251,15 @@ func unixTime(sec int64) time.Time {
 	return time.Unix(sec, 0)
 }
 
-const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason, last_accessed, read_count, last_verified`
+const rowCols = `name, type, descr, body, entities, related, source_sess, created_at, updated_at, invalid_at, invalidated_reason, last_accessed, read_count, last_verified, valid_from, supersedes`
 
 func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 	var r Row
 	var ents, rels string
-	var cAt, uAt, invAt, la, lv int64
+	var cAt, uAt, invAt, la, lv, vf int64
 	if err := sc.Scan(&r.Name, &r.Type, &r.Descr, &r.Body, &ents, &rels,
 		&r.SourceSess, &cAt, &uAt, &invAt, &r.InvalidReason,
-		&la, &r.ReadCount, &lv); err != nil {
+		&la, &r.ReadCount, &lv, &vf, &r.Supersedes); err != nil {
 		return Row{}, err
 	}
 	_ = json.Unmarshal([]byte(ents), &r.Entities)
@@ -253,6 +269,7 @@ func scanRow(sc interface{ Scan(...any) error }) (Row, error) {
 		r.InvalidAt = time.Unix(invAt, 0)
 	}
 	r.LastAccessed, r.LastVerified = unixTime(la), unixTime(lv)
+	r.ValidFrom = unixTime(vf)
 	return r, nil
 }
 
@@ -268,6 +285,24 @@ func (s *store) Get(ctx context.Context, name string) (Row, error) {
 		return Row{}, ErrNotFound
 	}
 	return r, err
+}
+
+// SupersededBy 返回把 name 取代为现行版本的记忆名（supersedes 反向边）；
+// 没有条目取代它时返回 ""。
+func (s *store) SupersededBy(ctx context.Context, name string) (string, error) {
+	t, sp, err := s.keyOf(ctx)
+	if err != nil {
+		return "", err
+	}
+	var by string
+	err = s.db.QueryRowContext(ctx,
+		`SELECT name FROM memories
+		 WHERE tenant_id=? AND space=? AND supersedes=? AND invalid_at=0
+		 ORDER BY updated_at DESC LIMIT 1`, t, sp, name).Scan(&by)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return by, err
 }
 
 func (s *store) BodiesOf(ctx context.Context, types []string) ([]Row, error) {
@@ -374,19 +409,53 @@ func (s *store) ApplyOps(ctx context.Context, ops []Op, sess string) error {
 			old := oldBody(name)
 			ents, _ := json.Marshal(op.Entities)
 			rels, _ := json.Marshal(op.Related)
+			// valid_from 取源消息时间（op.ValidFrom，由 dream 注入）；缺省回落
+			// 写入时刻。同名 supersede 的旧版留在 memory_log，不同名更替用
+			// supersedes 列指向被取代的旧条目（同名为空）。
+			vf := now
+			if !op.ValidFrom.IsZero() {
+				vf = op.ValidFrom.Unix()
+			}
+			sup := CleanName(op.Supersedes)
+			if sup == name {
+				sup = ""
+			}
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO memories
 				 (tenant_id, space, name, type, descr, body, entities, related,
-				  source_sess, created_at, updated_at)
-				 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+				  source_sess, created_at, updated_at, valid_from, supersedes)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 				 ON CONFLICT(tenant_id, space, name) DO UPDATE SET
 				  type=excluded.type, descr=excluded.descr, body=excluded.body,
 				  entities=excluded.entities, related=excluded.related,
 				  source_sess=excluded.source_sess, updated_at=excluded.updated_at,
+				  valid_from=excluded.valid_from,
+				  supersedes=CASE WHEN excluded.supersedes<>'' THEN excluded.supersedes ELSE supersedes END,
 				  invalid_at=0, invalidated_reason=''`,
 				t, sp, name, op.Type, op.Descr, op.Body,
-				string(ents), string(rels), srcSess, now, now); err != nil {
+				string(ents), string(rels), srcSess, now, now, vf, sup); err != nil {
 				return err
+			}
+			// 不同名更替：新条 supersedes 指向旧条，旧条在同一事务内软失效
+			// 并落一条 invalidate 流水（因果链：旧→新、何时失效都在库）。
+			if sup != "" {
+				oldSup := oldBody(sup)
+				res, err := tx.ExecContext(ctx,
+					`UPDATE memories SET invalid_at=?, invalidated_reason=?, updated_at=?
+					 WHERE tenant_id=? AND space=? AND name=? AND invalid_at=0`,
+					vf, "superseded by "+name+": "+op.Reason, now, t, sp, sup)
+				if err != nil {
+					return err
+				}
+				if n, err := res.RowsAffected(); err != nil {
+					return err
+				} else if n > 0 {
+					inv := Op{Kind: "invalidate", Name: sup,
+						Reason: "superseded by " + name + ": " + op.Reason}
+					if err := logIt(inv, oldSup, srcSess); err != nil {
+						return err
+					}
+				}
 			}
 			if err := logIt(op, old, srcSess); err != nil {
 				return err
@@ -734,6 +803,8 @@ func (s *store) Revert(ctx context.Context, name string, logID int64) error {
 	if cur, err := s.Get(ctx, name); err == nil {
 		op.Type, op.Descr = cur.Type, cur.Descr
 		op.Entities, op.Related = cur.Entities, cur.Related
+		op.Supersedes = cur.Supersedes
+		op.ValidFrom = cur.ValidFrom
 	}
 	return s.ApplyOps(ctx, []Op{op}, "revert")
 }

@@ -89,7 +89,11 @@ func TestReadToolPagesLongBody(t *testing.T) {
 		t.Fatalf("first page missing paging footer:\n%s", out1)
 	}
 	next, _ := strconv.Atoi(mm[1])
-	head := "[project] long-note — long note\n\n"
+	row, err := m.store.Get(ctx, "long-note")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := readHeader(row, false, row.Body)
 	if !strings.HasPrefix(out1, head) {
 		t.Fatalf("first page missing header:\n%s", out1)
 	}
@@ -221,8 +225,8 @@ func TestIndexLineCarriesSizeDateAndReadHint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantLine := "- [expression] reply-style — 回复偏好 · 3,041 B · " +
-		time.Unix(updated, 0).Format("01-02") + " → memory read name=reply-style"
+	wantLine := "- [expression] reply-style — 回复偏好 · 3,041 B · 现行 · " +
+		time.Unix(updated, 0).Format("2006-01-02") + " 起 → memory read name=reply-style"
 	if !strings.Contains(r.Text, wantLine) {
 		t.Fatalf("index line missing size/date/read hint, want %q:\n%s", wantLine, r.Text)
 	}

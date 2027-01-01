@@ -53,7 +53,11 @@ func seedEntries(t *testing.T, m *Memory, ctx context.Context, entries []seedEnt
 		t.Fatalf("unexpected store type %T", m.store)
 	}
 	for _, e := range entries {
-		if _, err := st.db.Exec(`UPDATE memories SET updated_at=? WHERE name=?`, e.updated, e.name); err != nil {
+		if e.updated == 0 {
+			continue
+		}
+		if _, err := st.db.Exec(`UPDATE memories SET updated_at=?, valid_from=? WHERE name=?`,
+			e.updated, e.updated, e.name); err != nil {
 			t.Fatal(err)
 		}
 	}

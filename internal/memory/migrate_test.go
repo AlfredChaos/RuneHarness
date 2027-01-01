@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"runeharness/internal/scope"
 )
@@ -159,6 +160,117 @@ func TestMigrateV3ToV4AddsUsageAndVerify(t *testing.T) {
 	if logs, err := st.VerifyLog(ctx, "alive", 5); err != nil || len(logs) != 1 {
 		t.Fatalf("verify log after migration: %+v err=%v", logs, err)
 	}
+}
+
+// v4 → v5（#20 时效与因果）：幂等补 valid_from 与 supersedes 两列；已有行
+// 与失效行都不受损。模拟中断重跑：valid_from 已加但 user_version 仍为 4。
+func TestMigrateV4ToV5AddsTemporalColumnsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE memories (
+			tenant_id TEXT NOT NULL, space TEXT NOT NULL, name TEXT NOT NULL,
+			type TEXT NOT NULL DEFAULT '', descr TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '', entities TEXT NOT NULL DEFAULT '[]',
+			related TEXT NOT NULL DEFAULT '[]', source_sess TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+			invalid_at INTEGER NOT NULL DEFAULT 0,
+			invalidated_reason TEXT NOT NULL DEFAULT '',
+			last_accessed INTEGER NOT NULL DEFAULT 0,
+			read_count INTEGER NOT NULL DEFAULT 0,
+			last_verified INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (tenant_id, space, name))`,
+		`CREATE TABLE memory_log (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL,
+			space TEXT NOT NULL, name TEXT NOT NULL, op TEXT NOT NULL,
+			old_body TEXT NOT NULL DEFAULT '', new_body TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '', sess TEXT NOT NULL DEFAULT '',
+			source_msg_id INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+		`CREATE TABLE memory_meta (
+			tenant_id TEXT NOT NULL, space TEXT NOT NULL, key TEXT NOT NULL,
+			value TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_id, space, key))`,
+		`CREATE TABLE memory_verify (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL,
+			space TEXT NOT NULL, name TEXT NOT NULL, verdict TEXT NOT NULL,
+			evidence TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL)`,
+		// 中断现场：valid_from 已加，supersedes 未加，user_version 仍停在 4。
+		`ALTER TABLE memories ADD COLUMN valid_from INTEGER NOT NULL DEFAULT 0`,
+		`PRAGMA user_version = 4`,
+	}
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prof := Lookup("coding")
+	space := spaceKey(scope.Scope{TenantID: "t1", Workspace: "/ws/proj"}, prof)
+	if _, err := db.Exec(
+		`INSERT INTO memories (tenant_id, space, name, type, descr, body, created_at, updated_at)
+		 VALUES ('t1', ?, 'alive', 'user', 'd', 'v4 body', 1, 1)`, space); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO memories (tenant_id, space, name, type, descr, body, created_at, updated_at,
+		                       invalid_at, invalidated_reason)
+		 VALUES ('t1', ?, 'gone', 'user', 'd', 'old body', 1, 1, 9, 'forget')`, space); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	st, err := Open(path, prof)
+	if err != nil {
+		t.Fatalf("interrupted v5 migration rerun must succeed: %v", err)
+	}
+	defer st.Close()
+	var v int
+	if err := st.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("schema version=%d err=%v, want %d", v, err, schemaVersion)
+	}
+	cols, err := tableCols(st.db, "memories")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"valid_from", "supersedes", "invalid_at"} {
+		if !cols[c] {
+			t.Fatalf("missing column %q after v4→v5: %v", c, cols)
+		}
+	}
+	ctx := ctxFor("t1", "/ws/proj", "s1")
+	// 老行不受损：valid_from 回落零值、supersedes 空；失效行仍保留 invalid_at。
+	alive, err := st.Get(ctx, "alive")
+	if err != nil || alive.Body != "v4 body" || !alive.ValidFrom.IsZero() || alive.Supersedes != "" {
+		t.Fatalf("alive row damaged by v5 migration: %+v err=%v", alive, err)
+	}
+	gone, err := st.Get(ctx, "gone")
+	if err != nil || !gone.Invalid() || gone.InvalidReason != "forget" {
+		t.Fatalf("invalid row damaged by v5 migration: %+v err=%v", gone, err)
+	}
+	// 新列可写可读：valid_from 取给定时间，supersedes 落库。
+	at := time.Date(2026, 12, 29, 10, 30, 0, 0, time.Local)
+	if err := st.ApplyOps(ctx, []Op{{
+		Kind: "upsert", Name: "fresh", Type: "project", Descr: "d", Body: "new body",
+		ValidFrom: at, Supersedes: "alive",
+	}}, "s1"); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := st.Get(ctx, "fresh")
+	if err != nil || fresh.ValidFrom.Unix() != at.Unix() || fresh.Supersedes != "alive" {
+		t.Fatalf("temporal columns not persisted: %+v err=%v", fresh, err)
+	}
+	// 再次 Open：幂等，不报 duplicate column。
+	st.Close()
+	st2, err := Open(path, prof)
+	if err != nil {
+		t.Fatalf("second Open after v5 failed: %v", err)
+	}
+	if err := st2.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("version after second Open=%d err=%v", v, err)
+	}
+	st2.Close()
 }
 
 func tableCols(db *sql.DB, table string) (map[string]bool, error) {
