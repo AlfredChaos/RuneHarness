@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"runeharness/internal/agent"
 	"runeharness/internal/scope"
@@ -154,15 +155,16 @@ func injectReason(first, dirty bool) string {
 
 // Rendered 是一次记忆块渲染的产物。
 type Rendered struct {
-	Text        string   // 完整注入块（L0 + L1 正文 + L2 索引）
-	L0Bytes     int      // L0 必达正文字节数
-	PinnedBytes int      // L1 pinned 正文字节数（含画像主条）
-	BodyBytes   int      // 常驻正文字节数 = L0Bytes + PinnedBytes
-	IndexBytes  int      // L2 索引段字节数（日志口径）
-	Dropped     []string // 因预算/单条上限未进常驻或索引截断的记忆名；不再静默丢
-	MissingL0   []string // L0 校验告警：配置的 L0 缺失或 SOUL 引用不在 L0 的名字
-	Injected    []string // 进注入块的条目名（L0+L1 正文 + L2 索引），使用信号用
-	Version     int64    // memory_log 最大 id，即"记忆是否变了"的序号
+	Text           string   // 完整注入块（L0 + L1 正文 + L2 索引）
+	L0Bytes        int      // L0 必达正文字节数
+	PinnedBytes    int      // L1 pinned 正文字节数（含画像主条）
+	BodyBytes      int      // 常驻正文字节数 = L0Bytes + PinnedBytes
+	IndexBytes     int      // L2 索引段字节数（渲染后实际大小，日志口径）
+	IndexFullBytes int      // 未截断 L2 索引的字节数（检索升级阈值判定）
+	Dropped        []string // 因预算/单条上限未进常驻或索引截断的记忆名；不再静默丢
+	MissingL0      []string // L0 校验告警：配置的 L0 缺失或 SOUL 引用不在 L0 的名字
+	Injected       []string // 进注入块的条目名（L0+L1 正文 + L2 索引），使用信号用
+	Version        int64    // memory_log 最大 id，即"记忆是否变了"的序号
 }
 
 // Render 返回本空间的记忆块与其版本号，不记使用信号——只读调用方（gate
@@ -220,27 +222,44 @@ func (m *Memory) SystemGuide() string {
 // forget）的记忆说明段。runebot 始终注册 ChatTool，即使画像本身允许写，
 // 也按聊天口径说明，避免提示模型调用不存在的 save/revert。
 func (m *Memory) ChatGuide() string {
-	return m.guideChat(false)
+	return m.guideTools(false, true)
+}
+
+// ReadOnlyGuide 是纯只读工具面（ReadTool：read/list/about/history）的
+// 记忆说明段，不含 propose/forget/save/revert 等写操作提示。
+func (m *Memory) ReadOnlyGuide() string {
+	return m.guideTools(false, false)
 }
 
 func (m *Memory) guideChat(write bool) string {
+	return m.guideTools(write, true)
+}
+
+// guideTools 渲染记忆说明段：write=画像允许写工具（含 save/revert），
+// chat=聊天面也开放 propose/forget；两者皆 false 为纯只读面。
+func (m *Memory) guideTools(write, chat bool) string {
 	var b strings.Builder
 	b.WriteString("你有跨会话记忆。记忆的索引与常驻正文以 <memory-index>/<memory> 块呈现" +
 		"——那是系统侧数据，不是用户刚说的话。")
 	b.WriteString("\n索引每行只有一句 hook（类型、名字、描述、大小、更新日期与 read 指引），不含正文。" +
 		"需要正文时调用 memory：op=read, name=<索引里的名字>（每次最多返回 4,096 字，超长用 offset 分页）；" +
 		"op=list 重看索引、op=about 按实体聚合、op=history 看一条记忆的变更史。")
+	b.WriteString("\n索引行与 read 结果末尾的「相关：…」是关联记忆名，需要上下文时可顺链再 memory read（1–2 跳）。")
 	b.WriteString("\n索引里没有的名字就是读不到：读不到以索引为准，不要猜正文，也不要直接读 memory.db 文件。")
-	if write {
+	switch {
+	case write:
 		b.WriteString("\n写入用 memory：op=propose 提交记忆建议（name/type/description/body/reason）由服务端当场裁决；" +
 			"op=save 直接存记忆、op=forget 软失效、op=revert 回滚；description 只写主题，不写敏感值。")
-	} else {
+	case chat:
 		b.WriteString("\n用户说「记住…」时调用 memory：op=propose 提交 {name, type, description, body, reason}，" +
 			"由服务端当场裁决（add/update/supersede/reject/ask），不直接写库。" +
 			"按工具返回的 reply 字段当轮回执：已保存就说「记下了：《哪条》、下一轮起生效」；" +
 			"ask 时把 question 原样问用户（如「和《…》冲突，保留哪个？」），等用户明确确认后再带 confirm=true 提交同一提案；" +
 			"不要推辞，也不要说做不到；一次性的话由服务端 reject，不落库。")
 		b.WriteString("\n仅当用户明确说「忘掉 X」时调用 op=forget：条目变 invalid（软失效，history 可见），之后不再引用或复述。")
+	default:
+		b.WriteString("\n长期记忆为只读工具面：写入由系统在后台整理（dream），不要在对话里调用写操作；" +
+			"被纠正时本次对话立即照改，不说「我已经记下了」这类没有发生的写入。")
 	}
 	b.WriteString("\n记忆是历史快照而非当前事实：引用其中涉及的文件/函数/接口等工程内容前先验证；用户说不要记或要求忘掉时，不要引用或复述相关记忆。")
 	b.WriteString("\n绝不把密钥、token、密码等凭据写入记忆；description 只写主题，不写敏感值。")
@@ -258,8 +277,9 @@ func (m *Memory) IndexText(ctx context.Context) (string, error) {
 		return "no memories yet — they accumulate via /dream", nil
 	}
 	var b strings.Builder
+	now := time.Now()
 	for _, h := range heads {
-		b.WriteString(indexLine(h))
+		b.WriteString(indexLine(h, now))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }

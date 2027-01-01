@@ -58,6 +58,7 @@ type Header struct {
 	LastAccessed time.Time
 	ReadCount    int
 	LastVerified time.Time
+	Related      []string // 关联记忆名（轻链：索引行与 read 末尾渲染为「相关：…」）
 }
 
 // Change 是 memory_log 里的一条变更记录；流水即审计与回放数据源。
@@ -179,4 +180,31 @@ func CleanName(s string) string {
 		s = strings.TrimRight(s[:120], "-")
 	}
 	return s
+}
+
+// maxRelatedLinks 是索引行/read 链接段最多渲染的相关条目数，防止超大
+// related 列表撑爆索引行或链接段。
+const maxRelatedLinks = 32
+
+// cleanRelated 把 related 规整成合法 slug 列表：逐项 CleanName、去空、
+// 去重、限流。模型写入的 related 不得带换行/标签；索引行与 read 结果都在
+// 渲染处过此函数，无法注入格式或 XML 边界。
+func cleanRelated(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(in), maxRelatedLinks))
+	seen := make(map[string]bool, len(in))
+	for _, r := range in {
+		n := CleanName(r)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+		if len(out) == maxRelatedLinks {
+			break
+		}
+	}
+	return out
 }

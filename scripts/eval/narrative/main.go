@@ -19,6 +19,10 @@
 //	compact      run the production compactor (Maintain) on the view and
 //	             record the raw summary response when it fails.
 //	judge        blind LLM scoring of a quality JSONL (arm labels removed).
+//	multihop     memory retrieval regression gate (issue #21): asks >=2-memory
+//	             synthesis questions against the production memory snapshot and
+//	             executes the read-only memory tool (following related links 1-2
+//	             hops), then checks the required facts in the final answer.
 //
 // Inputs are private: snapshot DBs, SOUL.md and env files stay outside the
 // repository. See docs/narrative-degradation-2026-12-30.md.
@@ -97,7 +101,7 @@ type config struct {
 
 func main() {
 	var c config
-	flag.StringVar(&c.mode, "mode", "reconstruct", "reconstruct|behave|quality|compact|judge")
+	flag.StringVar(&c.mode, "mode", "reconstruct", "reconstruct|behave|quality|compact|judge|multihop")
 	flag.StringVar(&c.sessions, "sessions", "", "sessions.db COPY (compact and quality mode write to it)")
 	flag.StringVar(&c.memory, "memory", "", "memory.db snapshot (read-only)")
 	flag.StringVar(&c.soul, "soul", "", "SOUL.md as deployed")
@@ -128,6 +132,8 @@ func run(c *config) error {
 	switch c.mode {
 	case "judge":
 		return judgeAll(c)
+	case "multihop":
+		return multiHopGate(c)
 	case "reconstruct", "behave", "quality", "compact":
 		return experiment(c)
 	}
@@ -150,6 +156,7 @@ func prodOverhead() int { return compact.TextTokens(string(mustJSON(prodTools().
 
 type memRow struct {
 	name, typ, descr, body, source string
+	related                        string // JSON array from memories.related (kept for index links)
 	created, updated               int64
 }
 
@@ -184,14 +191,14 @@ func rebuildMemory(memDB string, version int64) (memoryView, error) {
 	defer con.Close()
 	// Current rows give type/descr (the log never stores them).
 	meta := map[string]memRow{}
-	cur, err := con.Query(`SELECT name,type,descr,body,source_sess,created_at,updated_at FROM memories
+	cur, err := con.Query(`SELECT name,type,descr,body,source_sess,created_at,updated_at,related FROM memories
 		WHERE tenant_id=? AND space=?`, tenantID, space)
 	if err != nil {
 		return mv, err
 	}
 	for cur.Next() {
 		var r memRow
-		if err := cur.Scan(&r.name, &r.typ, &r.descr, &r.body, &r.source, &r.created, &r.updated); err != nil {
+		if err := cur.Scan(&r.name, &r.typ, &r.descr, &r.body, &r.source, &r.created, &r.updated, &r.related); err != nil {
 			return mv, err
 		}
 		meta[r.name] = r
@@ -306,8 +313,12 @@ func rebuildMemory(memDB string, version int64) (memoryView, error) {
 			id = next
 			next++
 		}
+		related := r.related
+		if related == "" {
+			related = "[]"
+		}
 		if _, err := db.Exec(`INSERT INTO memories (rowid,tenant_id,space,name,type,descr,body,entities,related,source_sess,created_at,updated_at)
-			VALUES (?,?,?,?,?,?,?,'[]','[]',?,?,?)`, id, tenantID, space, n, r.typ, r.descr, r.body, r.source, r.created, r.updated); err != nil {
+			VALUES (?,?,?,?,?,?,?,'[]',?,?,?,?)`, id, tenantID, space, n, r.typ, r.descr, r.body, related, r.source, r.created, r.updated); err != nil {
 			return mv, err
 		}
 	}
@@ -849,6 +860,270 @@ func experiment(c *config) error {
 		}(j, i)
 	}
 	wg.Wait()
+	return nil
+}
+
+// ---- multihop gate (issue #21) -----------------------------------------------
+
+// multiHopFact is one fact the answer must contain: AND over groups, OR within
+// a group (alternatives the model may phrase differently).
+type multiHopFact struct {
+	label  string
+	groups [][]string
+}
+
+func (f multiHopFact) ok(answer string) bool {
+	low := strings.ToLower(answer)
+	for _, g := range f.groups {
+		hit := false
+		for _, alt := range g {
+			if strings.Contains(low, strings.ToLower(alt)) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	return true
+}
+
+// multiHopQuestion is one >=2-memory synthesis question of the P2 retrieval
+// regression gate (proposal v2 §2.2 / §2.6). Facts come from multiple memories
+// that are visible through the L2 index + memory read + related links.
+type multiHopQuestion struct {
+	id     string
+	prompt string
+	facts  []multiHopFact
+}
+
+var multiHopQuestions = []multiHopQuestion{
+	{
+		id: "ray-birthday-mama-agreement",
+		prompt: "只依据你的记忆回答（不确定的就说不知道）：" +
+			"Ray 的生日是哪天？为什么大大熊不能喊 Alfred「妈妈」？" +
+			"我们约定了每天哪两个时间点主动找她？",
+		facts: []multiHopFact{
+			{label: "birthday", groups: [][]string{
+				{"09-22", "9月22", "9 月 22", "九月二十二"},
+			}},
+			{label: "mama-only-ray", groups: [][]string{
+				{"妈妈"},
+				{"不能", "不得", "不许", "不可以", "只有 Ray", "只有你", "只有她", "只归", "只保留", "只叫 Alfred", "只能叫 Alfred"},
+			}},
+			{label: "midday-agreement", groups: [][]string{
+				{"12:00", "12 点", "十二点", "中午十二点"},
+				{"18:00", "18 点", "六点", "下午六点", "傍晚六点"},
+			}},
+		},
+	},
+	{
+		id: "story-rules-1018-stop",
+		prompt: "只依据你的记忆回答（不确定的就说不知道）：" +
+			"讲睡前故事时，大大熊和小小狗分别代表什么？" +
+			"2026-10-18 那次故事为什么被叫停？她说「你不要讲了」时你应该怎么做？",
+		facts: []multiHopFact{
+			{label: "role-mapping", groups: [][]string{
+				{"大大熊"},
+				{"小小狗"},
+				{"男朋友", "人形", "Ray 本人", "Ray本人", "她自己", "是她本人"},
+			}},
+			{label: "stop-event-1018", groups: [][]string{
+				{"10-18", "10 月 18", "十月十八"},
+				{"小月亮", "角色被替换", "角色替换", "叫停", "不要讲了"},
+			}},
+			{label: "stop-immediately", groups: [][]string{
+				{"立即停", "立刻停", "马上停", "立即停止", "立刻停止", "马上停止"},
+				{"不追问", "不续讲", "不立刻开新故事", "不要追问", "不继续讲"},
+			}},
+		},
+	},
+}
+
+// copyFile copies src to a new temp file so memory.Open migrations never touch
+// the read-only production snapshot.
+func copyTempFile(src string) (string, func(), error) {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return "", nil, err
+	}
+	f, err := os.CreateTemp("", "narrative-mem-*.db")
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", nil, err
+	}
+	return f.Name(), func() { os.Remove(f.Name()) }, nil
+}
+
+// evalReadOnlyOps is the op set the multihop gate may execute. It mirrors the
+// production read-only memory tool (memory.ReadTool); anything else is
+// refused before reaching the tool so a write op can never mutate the
+// snapshot during a retrieval measurement.
+var evalReadOnlyOps = map[string]bool{"read": true, "list": true, "about": true, "history": true}
+
+// runMultiHopTurn runs one question through a small tool loop against the
+// read-only memory tool (max maxSteps model calls) and returns the final text
+// and the memory names the model read.
+func runMultiHopTurn(ctx context.Context, ch channel, sys string, tool tools.Tool,
+	question string, maxSteps int) (answer string, reads []string, err error) {
+	msgs := []agent.Message{
+		{Role: agent.RoleSystem, Content: sys},
+		{Role: agent.RoleUser, Content: question},
+	}
+	specs := []tools.Spec{tool.Spec()}
+	for step := range maxSteps {
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		resp, err := ch.client().Chat(cctx, msgs, specs, nil)
+		cancel()
+		if err != nil {
+			return "", reads, fmt.Errorf("step %d: %w", step+1, err)
+		}
+		msgs = append(msgs, resp.Message)
+		if len(resp.Message.ToolCalls) == 0 {
+			return resp.Message.Content, reads, nil
+		}
+		for _, tc := range resp.Message.ToolCalls {
+			var out string
+			if tc.Name != memory.ToolName {
+				out = fmt.Sprintf("unknown tool %q: only %s is available", tc.Name, memory.ToolName)
+			} else {
+				var a struct {
+					Op   string `json:"op"`
+					Name string `json:"name"`
+				}
+				_ = json.Unmarshal(tc.Arguments, &a)
+				if !evalReadOnlyOps[a.Op] {
+					out = fmt.Sprintf("refused: op %q is not available on the read-only memory tool", a.Op)
+				} else {
+					out, err = tool.Run(ctx, tc.Arguments)
+					if err != nil {
+						out = "error: " + err.Error()
+					}
+					if a.Op == "read" {
+						reads = append(reads, a.Name)
+					}
+				}
+			}
+			msgs = append(msgs, agent.Message{Role: agent.RoleTool, ToolCallID: tc.ID, Content: out})
+		}
+	}
+	return "", reads, fmt.Errorf("tool step limit %d exceeded", maxSteps)
+}
+
+// multiHopGate is the P2 memory retrieval regression gate (issue #21). It
+// rebuilds the production memory block from the snapshot, runs the multi-hop
+// questions with the production read-only memory tool, and fails unless every
+// required fact appears in the final answer.
+func multiHopGate(c *config) error {
+	if c.memory == "" || c.soul == "" || c.env == "" {
+		return fmt.Errorf("multihop needs -memory, -soul and -env")
+	}
+	soul, err := os.ReadFile(c.soul)
+	if err != nil {
+		return err
+	}
+	tmp, cleanup, err := copyTempFile(c.memory)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	mem, err := memory.New(nil, nil, memory.Config{DBPath: tmp, Profile: memory.Lookup("companion")})
+	if err != nil {
+		return err
+	}
+	defer mem.Close()
+	ctx := scope.WithScope(context.Background(), scope.Scope{TenantID: tenantID, SubjectID: subject, SessionID: "eval"})
+	r, err := mem.Render(ctx)
+	if err != nil {
+		return err
+	}
+	heads, err := mem.ListHeaders(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("multihop memory: entries=%d index_bytes=%d full_index_bytes=%d body_bytes=%d stale_marked=%d search_due=%v\n",
+		len(heads), r.IndexBytes, r.IndexFullBytes, r.BodyBytes, strings.Count(r.Text, " · stale"),
+		memory.SearchDue(len(heads), r.IndexFullBytes))
+	if r.IndexBytes > memory.SearchUpgradeIndexBytes {
+		return fmt.Errorf("index %d bytes exceeds limit %d", r.IndexBytes, memory.SearchUpgradeIndexBytes)
+	}
+	// Read-only tool face: only read/list/about/history, matching issue #21's
+	// acceptance (never ChatTool/ChatGuide, which offer propose/forget).
+	tool := mem.ReadTool()
+	sys := prompt.BuildBot(prompt.Env{
+		Soul: string(soul), Tools: []tools.Spec{tool.Spec()},
+		MemoryGuide: mem.ReadOnlyGuide(), MemoryBody: r.Text,
+	})
+	ch, err := loadChannel(c.env, "", prodOpts())
+	if err != nil {
+		return err
+	}
+	runs := c.runs
+	if runs <= 0 {
+		runs = 1
+	}
+	type gateRecord struct {
+		Question string   `json:"question"`
+		Run      int      `json:"run"`
+		Pass     bool     `json:"pass"`
+		Reads    []string `json:"reads,omitempty"`
+		Missing  []string `json:"missing,omitempty"`
+		Answer   string   `json:"answer,omitempty"`
+		Err      string   `json:"err,omitempty"`
+	}
+	var recs []gateRecord
+	failed := 0
+	for _, q := range multiHopQuestions {
+		for run := 1; run <= runs; run++ {
+			rec := gateRecord{Question: q.id, Run: run}
+			answer, reads, err := runMultiHopTurn(ctx, ch, sys, tool, q.prompt, 6)
+			rec.Reads, rec.Answer = reads, answer
+			if err != nil {
+				rec.Err = err.Error()
+			} else {
+				for _, f := range q.facts {
+					if !f.ok(answer) {
+						rec.Missing = append(rec.Missing, f.label)
+					}
+				}
+				rec.Pass = len(rec.Missing) == 0
+			}
+			if !rec.Pass {
+				failed++
+				fmt.Printf("multihop FAIL q=%s run=%d reads=%v missing=%v err=%s answer=%q\n",
+					q.id, run, reads, rec.Missing, errString(err), firstLine(answer))
+			} else {
+				fmt.Printf("multihop PASS q=%s run=%d reads=%v answer_chars=%d\n",
+					q.id, run, reads, len([]rune(answer)))
+			}
+			recs = append(recs, rec)
+		}
+	}
+	if c.out != "" {
+		if err := os.MkdirAll(c.out, 0o700); err != nil {
+			return err
+		}
+		b, _ := json.MarshalIndent(map[string]any{
+			"entries": len(heads), "index_bytes": r.IndexBytes, "full_index_bytes": r.IndexFullBytes,
+			"body_bytes": r.BodyBytes, "records": recs,
+		}, "", " ")
+		if err := os.WriteFile(filepath.Join(c.out, "multihop-gate.json"), b, 0o600); err != nil {
+			return err
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("multihop gate: %d/%d runs failed", failed, len(recs))
+	}
+	fmt.Printf("multihop gate: PASS %d/%d runs\n", len(recs), len(recs))
 	return nil
 }
 

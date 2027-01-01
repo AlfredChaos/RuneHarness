@@ -49,12 +49,14 @@ func (t memTool) canPropose() bool {
 
 func (t memTool) Spec() tools.Spec {
 	desc := "Read long-term memory. Ops: read (fetch body by name, at most 4,096 chars per call; " +
-		"page with offset when longer), list (index), about (memories about an entity), " +
+		"page with offset when longer; the result ends with 相关：<names> links to related memories, " +
+		"follow them with another read, 1-2 hops), list (index), about (memories about an entity), " +
 		"history (change log for one memory). On a read miss, trust the index and do not guess. " +
 		"Never store secrets, tokens or credentials."
 	if t.canPropose() {
 		desc = "Read long-term memory and propose new memories. Ops: read (fetch body by name, " +
-			"at most 4,096 chars per call; page with offset when longer), list (index), about " +
+			"at most 4,096 chars per call; page with offset when longer; the result ends with 相关：" +
+			"<names> links to related memories, follow them with another read, 1-2 hops), list (index), about " +
 			"(memories about an entity), history (change log for one memory), propose (submit a " +
 			"memory for server-side adjudication: add/update/supersede/reject/ask; follow the " +
 			"returned reply to the user in the same turn), forget (soft-invalidate a memory; only " +
@@ -63,8 +65,9 @@ func (t memTool) Spec() tools.Spec {
 	}
 	if t.writable() {
 		desc = "Read and write long-term memory. Ops: read (fetch body by name, at most 4,096 chars " +
-			"per call; page with offset when longer), list (index), about (memories about an entity), " +
-			"history (change log for one memory), propose (submit a memory for server-side " +
+			"per call; page with offset when longer; the result ends with 相关：<names> links to related " +
+			"memories, follow them with another read, 1-2 hops), list (index), about (memories about an " +
+			"entity), history (change log for one memory), propose (submit a memory for server-side " +
 			"adjudication and receipt), save (store a memory), forget (soft-invalidate a memory), " +
 			"revert (undo a change). On a read miss, trust the index and do not guess. " +
 			"Never store secrets, tokens or credentials."
@@ -288,8 +291,20 @@ func (t memTool) read(ctx context.Context, in toolArgs) (string, bool, error) {
 	return out, false, err
 }
 
-// renderReadPage 渲染一页正文：整条结果（头部+正文+分页提示）不超过
-// readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。
+// relatedLine 是 read 结果末尾的相关链接段：「相关：a, b」。related 逐项
+// 清洗为 slug（cleanRelated），不渲染原始串。
+func relatedLine(related []string) string {
+	rels := cleanRelated(related)
+	if len(rels) == 0 {
+		return ""
+	}
+	return "\n\n相关：" + strings.Join(rels, ", ")
+}
+
+// renderReadPage 渲染一页正文：整条结果（头部+正文+分页提示+相关链接）
+// 不超过 readResultRunes 字；正文按 rune 切分，不切坏 UTF-8。相关链接只在
+// 最后一页追加，且所有分支（空正文、短正文、offset 越界）都受同一预算约束；
+// 链接段最多占预算一半，极端 related 列表不得挤掉正文。
 func renderReadPage(r Row, offset int) (string, error) {
 	if offset < 0 {
 		return "", fmt.Errorf("offset must be >= 0")
@@ -297,34 +312,81 @@ func renderReadPage(r Row, offset int) (string, error) {
 	body := []rune(r.Body)
 	total := len(body)
 	head := fmt.Sprintf("[%s] %s — %s\n\n", r.Type, r.Name, r.Descr)
-	if offset >= total {
-		if total == 0 {
-			return strings.TrimRight(head, "\n"), nil
-		}
-		return head + fmt.Sprintf("(end of body; total %d chars)", total), nil
-	}
-	capBody := readResultRunes - utf8.RuneCountInString(head)
-	if capBody <= 0 {
+	headN := utf8.RuneCountInString(head)
+	budget := readResultRunes - headN
+	if budget <= 0 {
 		return "", fmt.Errorf("memory entry header exceeds %d chars", readResultRunes)
 	}
-	end := min(offset+capBody, total)
-	for end < total {
+	// 相关链接统一先按预算一半截断；后续分支只在此基础上再收窄。
+	links := relatedLine(r.Related)
+	if n := utf8.RuneCountInString(links); n > budget/2 {
+		links = clipRunes(links, budget/2)
+	}
+	linksN := utf8.RuneCountInString(links)
+	// fitLinks 返回不超 available 字的链接段（放不下就截断）。
+	fitLinks := func(available int) string {
+		if available <= 0 || linksN == 0 {
+			return ""
+		}
+		if linksN <= available {
+			return links
+		}
+		return clipRunes(links, available)
+	}
+	if offset >= total {
+		if total == 0 {
+			trimmed := strings.TrimRight(head, "\n")
+			return trimmed + fitLinks(readResultRunes-utf8.RuneCountInString(trimmed)), nil
+		}
+		tail := fmt.Sprintf("(end of body; total %d chars)", total)
+		if tailN := utf8.RuneCountInString(tail); tailN > budget {
+			tail = clipRunes(tail, budget)
+		}
+		tailN := utf8.RuneCountInString(tail)
+		return head + tail + fitLinks(budget-tailN), nil
+	}
+	// 末页：剩余正文 + 相关链接一并装下。
+	if total-offset+linksN <= budget {
+		return head + string(body[offset:total]) + links, nil
+	}
+	// 剩余正文装得下、但加上链接超预算：正文优先，链接按剩余预算截断。
+	if total-offset <= budget {
+		return head + string(body[offset:total]) + fitLinks(budget-(total-offset)), nil
+	}
+	// 非末页：留出 [more: offset=N of M chars] 脚注，末页才带相关链接。
+	end := min(offset+budget, total-1)
+	for {
 		footer := fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total)
-		maxBody := capBody - utf8.RuneCountInString(footer)
+		maxBody := budget - utf8.RuneCountInString(footer)
 		if maxBody <= 0 {
 			return "", fmt.Errorf("memory entry header leaves no room for body")
 		}
-		next := min(offset+maxBody, total)
-		if next == end {
+		next := min(offset+maxBody, total-1)
+		if next <= offset {
+			return "", fmt.Errorf("memory entry header leaves no room for body")
+		}
+		if next >= end {
 			break
 		}
 		end = next
 	}
-	out := head + string(body[offset:end])
-	if end < total {
-		out += fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total)
+	return head + string(body[offset:end]) +
+		fmt.Sprintf("\n\n[more: offset=%d of %d chars]", end, total), nil
+}
+
+// clipRunes 把 s 截到至多 n 个 rune，截断时以 … 结尾。
+func clipRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
 	}
-	return out, nil
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	if n == 1 {
+		return "…"
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func (t memTool) about(ctx context.Context, in toolArgs) (string, error) {

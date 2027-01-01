@@ -78,6 +78,15 @@ go test . ./internal/...
   包注释，理由见 docs/runeharness-bot-style-plan.md 第 2 阶段）。
   写路径：`memory` 工具（safe 名单内）+ dream 消化（手动 /dream、
   定时、退出收尾三触发器）。
+- 检索（#21 P2）：L2 索引按 tier → updated_at 倒序，L1 已注入的条目不重复进
+  索引；超 30 天未更新标 `stale`（只标记不评分）；`related` 列渲染为
+  「相关：…」（索引行与 `memory read` 末尾，模型顺链再 read 1–2 跳）。read
+  总账 (op,name,bytes,turn) 由 #12 的 `logMemoryCall` 记录。阈值：条目 >200
+  或未截断索引 >8KB 才启用 FTS5/BM25 检索，未到阈值无 search op；同条件或回归门
+  多跳失败才允许 dream 生成 `type=wiki` 条目（P2 仅记录阈值，未实现）。多跳
+  回归门：`go test ./internal/memory -run TestMultiHopRegressionGate -v`；
+  真端点：`go run ./scripts/eval/narrative -mode multihop -memory <snapshot>
+  -soul <SOUL.md> -env <prod.env>`。
 - 凭据两道闸：提示词 DoNot + `LooksLikeSecret` 代码层扫描，写入一律过。
 - 相关 env：RUNE_MEMORY（总开关）、RUNE_MEMORY_DB、RUNE_MEMORY_PROFILE、
   RUNE_MEMORY_DREAM、RUNE_MEMORY_MODEL（dream 提取可换轻量模型）。
