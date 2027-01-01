@@ -214,13 +214,15 @@ func main() {
 		permCfg.SafeTools = append(permCfg.SafeTools,
 			cron.CreateToolName, cron.ListToolName, cron.DeleteToolName)
 	}
-	// memory 工具写本地库，是低危操作——进 safe 名单不弹确认
-	// （画像关闭写工具时 Tool() 返回 nil，不注册）。
+	// memory 工具写本地库，是低危操作——进 safe 名单不弹确认。
+	// 画像允许写时注册读写面，否则只注册只读面。
 	if mem != nil {
-		if t := mem.Tool(); t != nil {
-			toolSet = append(toolSet, t)
-			permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)
+		t := mem.WriteTool()
+		if t == nil {
+			t = mem.ReadTool()
 		}
+		toolSet = append(toolSet, t)
+		permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)
 	}
 	desk := permission.New(permCfg)
 

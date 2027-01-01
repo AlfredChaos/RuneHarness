@@ -15,20 +15,6 @@ import (
 	"runeharness/internal/session"
 )
 
-// turnCtxKey 是 slot 注入每轮 ctx 的私有键（turnID、ledger emit）。
-type turnCtxKey struct{}
-
-// WithTurnID 把本轮 id 放进 ctx；harness 内 emit 回调用它给事件补归属。
-func WithTurnID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, turnCtxKey{}, id)
-}
-
-// TurnIDFromContext 返回当前轮的 turnID；轮外调用返回空串。
-func TurnIDFromContext(ctx context.Context) string {
-	id, _ := ctx.Value(turnCtxKey{}).(string)
-	return id
-}
-
 // slot 是单个 (tenant,channel,chat) 的执行槽：一轮跑一个 TurnRunner，
 // 期间到的请求排队，Interrupt 取消当前轮，ask 经 pending 路由答复。
 type slot struct {
@@ -179,7 +165,7 @@ func (s *slot) runTurn(in TurnInput) {
 	s.turnSeq++
 	seq := s.turnSeq
 	turnID := fmt.Sprintf("t_%d_%d", seq, time.Now().UnixNano()%100000)
-	turnCtx, cancel := context.WithCancel(WithTurnID(s.slotCtx, turnID))
+	turnCtx, cancel := context.WithCancel(scope.WithTurnID(s.slotCtx, turnID))
 	s.cancel = cancel
 	s.curTurn = turnID
 	s.mu.Unlock()

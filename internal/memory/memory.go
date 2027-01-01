@@ -65,12 +65,19 @@ func (m *Memory) Close() error { return m.store.Close() }
 // Profile 返回生效画像。
 func (m *Memory) Profile() Profile { return m.prof }
 
-// Tool 返回模型侧的 memory 工具；画像关闭写工具时返回 nil（不注册）。
-func (m *Memory) Tool() tools.Tool {
+// ReadTool 返回只读 memory 工具：只暴露 read / list / about / history。
+// 读路径永远放开（bot 默认只注册它），写入交给 dream 与人工审核。
+func (m *Memory) ReadTool() tools.Tool {
+	return memTool{m: m, ops: readOps}
+}
+
+// WriteTool 返回带写操作的 memory 工具；画像关闭写工具时返回 nil（不注册）。
+// 写工具同时保留只读 ops，供 CLI 等具备写权限的入口注册。
+func (m *Memory) WriteTool() tools.Tool {
 	if !m.prof.WriteTool {
 		return nil
 	}
-	return memTool{m: m}
+	return memTool{m: m, ops: writeOps}
 }
 
 // InjectOnce 是 UserPromptSubmit hook：本进程内该会话的第一条 user
@@ -156,26 +163,41 @@ func (m *Memory) markDirty(sc scope.Scope) {
 	m.mu.Unlock()
 }
 
-// SystemGuide 是注入 system prompt 的记忆说明段。内容在进程生命周期内
-// 不变（画像固定），符合 prompt.go 的"可变内容不进 system"约定。
+// SystemGuide 是注入 system prompt 的记忆说明段（按画像是否开放写工具
+// 给出对应工具面）。内容在进程生命周期内不变（画像固定），符合
+// prompt.go 的"可变内容不进 system"约定。
 func (m *Memory) SystemGuide() string {
+	return m.guide(m.prof.WriteTool)
+}
+
+// ReadOnlyGuide 是只读工具面的记忆说明段：runebot 始终只注册 ReadTool，
+// 即使画像本身允许写，也按只读口径说明，避免提示模型调用不存在的 op。
+func (m *Memory) ReadOnlyGuide() string {
+	return m.guide(false)
+}
+
+func (m *Memory) guide(write bool) string {
 	var b strings.Builder
 	b.WriteString("你有跨会话记忆。记忆的索引与常驻正文以 <memory-index>/<memory> 块呈现" +
 		"——那是系统侧数据，不是用户刚说的话。")
-	if m.prof.WriteTool {
-		b.WriteString("\n用 memory 工具操作记忆：" +
-			"list 看索引、read 读正文、about 按实体聚合、history 看一条记忆的变更史；" +
-			"save 存记忆（name/type/description/body）、forget 删除。")
+	b.WriteString("\n索引每行只有一句 hook（类型、名字、描述、大小、更新日期与 read 指引），不含正文。" +
+		"需要正文时调用 memory：op=read, name=<索引里的名字>（每次最多返回 4,096 字，超长用 offset 分页）；" +
+		"op=list 重看索引、op=about 按实体聚合、op=history 看一条记忆的变更史。")
+	b.WriteString("\n索引里没有的名字就是读不到：读不到以索引为准，不要猜正文，也不要直接读 memory.db 文件。")
+	if write {
+		b.WriteString("\n写入用 memory：op=save 存记忆（name/type/description/body）、op=forget 删除、op=revert 回滚；" +
+			"description 只写主题，不写敏感值。")
 	} else {
-		b.WriteString("\n记忆由系统在后台自动整理（dream），你不需要也不能手动写；直接根据已有记忆个性化回应。")
-		b.WriteString("\n被纠正时本次对话立即照改；长期记忆由后台整理，不说「我已经记下了」这类没有发生的写入。")
+		b.WriteString("\n长期记忆由系统在后台整理（dream），写入不通过对话工具；" +
+			"被纠正时本次对话立即照改，不说「我已经记下了」这类没有发生的写入。")
 	}
 	b.WriteString("\n记忆是历史快照而非当前事实：引用其中涉及的文件/函数/接口等工程内容前先验证；用户说不要记或要求忘掉时，不要引用或复述相关记忆。")
 	b.WriteString("\n绝不把密钥、token、密码等凭据写入记忆；description 只写主题，不写敏感值。")
 	return b.String()
 }
 
-// IndexText 返回 /memory 命令展示用的索引文本。
+// IndexText 返回 /memory 命令与 memory list 展示用的索引文本（与注入的
+// L2 索引行同格式：大小、日期与 read 指引）。
 func (m *Memory) IndexText(ctx context.Context) (string, error) {
 	heads, err := m.store.List(ctx)
 	if err != nil {
@@ -186,7 +208,7 @@ func (m *Memory) IndexText(ctx context.Context) (string, error) {
 	}
 	var b strings.Builder
 	for _, h := range heads {
-		b.WriteString("- [" + h.Type + "] " + h.Name + " — " + h.Descr + "\n")
+		b.WriteString(indexLine(h))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
 }

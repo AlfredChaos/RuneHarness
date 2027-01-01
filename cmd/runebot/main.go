@@ -222,11 +222,9 @@ func main() {
 		permCfg.SafeTools = append(permCfg.SafeTools,
 			cron.CreateToolName, cron.ListToolName, cron.DeleteToolName)
 	}
-	if mem != nil {
-		if t := mem.Tool(); t != nil {
-			toolSet = append(toolSet, t)
-			permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)
-		}
+	if t := memoryTool(mem); t != nil {
+		toolSet = append(toolSet, t)
+		permCfg.SafeTools = append(permCfg.SafeTools, memory.ToolName)
 	}
 	desk := permission.New(permCfg)
 
@@ -343,7 +341,7 @@ func main() {
 				env.Tools = registry.Specs()
 			}
 			if env.MemoryGuide == "" && mem != nil {
-				env.MemoryGuide = mem.SystemGuide()
+				env.MemoryGuide = mem.ReadOnlyGuide()
 			}
 			// 记忆常驻：每轮比对 memory_log 版本，变了才用 Render 的新块
 			// 重建 system——dream 写完规则下一轮生效，位置固定在最前。
@@ -481,6 +479,15 @@ func main() {
 	if mem != nil && cfg.MemoryDream {
 		mem.DreamOnExit(scope.WithScope(context.Background(), gwScope))
 	}
+}
+
+// memoryTool 返回 bot 注册的记忆工具：始终只读（read/list/about/history），
+// save/forget/revert 不暴露给聊天模型，写入交给 dream。
+func memoryTool(mem *memory.Memory) tools.Tool {
+	if mem == nil {
+		return nil
+	}
+	return mem.ReadTool()
 }
 
 func envOr(key, def string) string {

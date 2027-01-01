@@ -133,7 +133,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT name, type, descr, updated_at FROM memories
+		`SELECT name, type, descr, COALESCE(LENGTH(CAST(body AS BLOB)), 0), updated_at FROM memories
 		 WHERE tenant_id=? AND space=? ORDER BY updated_at DESC`, t, sp)
 	if err != nil {
 		return nil, err
@@ -143,7 +143,7 @@ func (s *store) List(ctx context.Context) ([]Header, error) {
 	for rows.Next() {
 		var h Header
 		var at int64
-		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &at); err != nil {
+		if err := rows.Scan(&h.Name, &h.Type, &h.Descr, &h.SizeBytes, &at); err != nil {
 			return nil, err
 		}
 		h.UpdatedAt = time.Unix(at, 0)

@@ -104,7 +104,7 @@ func TestRevertTool(t *testing.T) {
 	}
 	defer m.Close()
 	ctx := ctxSub("bear", "app", "s1")
-	tool := memTool{m: m}
+	tool := memTool{m: m, ops: writeOps}
 	if _, err := tool.Run(ctx, []byte(`{"op":"save","name":"note","type":"bond","description":"d","body":"v1"}`)); err != nil {
 		t.Fatal(err)
 	}

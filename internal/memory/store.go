@@ -35,11 +35,13 @@ type Row struct {
 	UpdatedAt  time.Time
 }
 
-// Header 是索引渲染用的记忆头（不含正文）。
+// Header 是索引渲染用的记忆头（不含正文）；SizeBytes 是正文 UTF-8 字节数，
+// 索引行展示用（"3,041 B"）。
 type Header struct {
 	Name      string
 	Type      string
 	Descr     string
+	SizeBytes int
 	UpdatedAt time.Time
 }
 
