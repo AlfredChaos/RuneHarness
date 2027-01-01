@@ -143,17 +143,10 @@ type Runner struct {
 	mgr    *runner.Manager
 	sess   runner.SessionStore
 	binder runner.Binder
-	raw    rawHistoryLoader // 可选：LoadRawHistory（sqlite.Store 满足）
 	mem    MemorySource
 	gate   Gate
 	limits Limits
 	cfg    RunnerConfig
-}
-
-// rawHistoryLoader 是可选能力：读原始行（含 Usage）用于统计本轮 token——
-// Fold 视图会把 turn_end 控制行之前的 assistant Usage 清空。
-type rawHistoryLoader interface {
-	LoadRawHistory(ctx context.Context, sessionID string) ([]agent.Message, error)
 }
 
 // NewRunner 装配投递侧。mem 可为 nil（无记忆时 gate 只剩最近消息与候选）。
@@ -175,12 +168,8 @@ func NewRunner(store *Store, mgr *runner.Manager, sess runner.SessionStore,
 	if b, ok := sess.(runner.Binder); ok {
 		binder = b
 	}
-	var raw rawHistoryLoader
-	if rl, ok := sess.(rawHistoryLoader); ok {
-		raw = rl
-	}
 	return &Runner{
-		store: store, mgr: mgr, sess: sess, binder: binder, raw: raw, mem: mem,
+		store: store, mgr: mgr, sess: sess, binder: binder, mem: mem,
 		gate: Gate{LLM: llm}, limits: limits, cfg: cfg,
 	}
 }
@@ -225,8 +214,14 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	})
 	if gerr != nil {
 		// 异常按 SKIP（宁可不说）：不跑完整轮、不落任何消息。
-		if _, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
+		updated, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now)
+		if err != nil {
 			slog.Warn("wake: mark skipped failed", "intent", it.ID, "err", err)
+		} else if !updated {
+			// gate 期间已被清扫路径终结（如 SweepQueuedExpired 已记
+			// dropped 审计）：不再追加 gate/error，避免矛盾审计。
+			slog.Info("wake: intent already finalized during gate", "intent", it.ID)
+			return nil
 		}
 		r.log(ctx, LogEntry{
 			At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
@@ -238,8 +233,13 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	}
 	outcome := ""
 	if !dec.Go {
-		if _, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now); err != nil {
+		updated, err := r.store.SetIntentState(ctx, it.ID, StateSkipped, now)
+		if err != nil {
 			slog.Warn("wake: mark skipped failed", "intent", it.ID, "err", err)
+		} else if !updated {
+			// 同 gate error 路径：已被清扫/其它路径终结，不再补 gate/skip。
+			slog.Info("wake: intent already finalized during gate", "intent", it.ID)
+			return nil
 		}
 		outcome = OutcomeSkipped
 	}
@@ -306,33 +306,38 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	}
 
 	// 跑完整轮（提交隐藏 prompt；slot 按 Proactive 收窄工具面、抑制空/失败
-	// 输出并跳过命名）。
-	sid := it.SessionID
-	beforeView := len(r.load(ctx, key, sid))
-	beforeRaw := maxRowID(r.rawHistory(ctx, key, sid))
+	// 输出并跳过命名）。本轮是否 sent 与 token 由 slot 通过 ProactiveDone
+	// 按 turn 精确回传——不扫描全局行号水位，避免把随后用户轮的回复算成本
+	// 轮产出（#37）。
 	tz = r.tzFor(ctx, it)
 	prompt := buildTurnPrompt(it, now, tz)
+	done := make(chan runner.ProactiveResult, 1)
 	if err := r.mgr.Submit(ctx, key, runner.TurnInput{
-		Prompt: prompt, Hidden: true, Proactive: true,
+		Prompt: prompt, Hidden: true, Proactive: true, ProactiveDone: done,
 	}); err != nil {
 		// 忙碌/队列满：直接丢弃记日志（等待期间人可能已经回来）。
 		r.drop(ctx, it, now, ReasonChatBusy)
 		return nil
 	}
-	if err := r.waitTurn(ctx, key, sid, beforeView, beforeRaw, wait); err != nil {
-		// 超时/取消：撤销仍在跑的主动轮（只撤主动轮，不误伤用户轮），等它
-		// 落定（有界）后再按实际产出记账——超时前已经写出可见消息的情况
-		// 必须计 sent 配额与退避，不能记成 silent。
-		slog.Warn("wake: full turn did not finish in time, cancelling", "intent", it.ID, "err", err)
+	res, ok := awaitProactive(ctx, done, wait)
+	if !ok {
+		// 超时/取消：撤销仍在跑的主动轮（只撤主动轮，不误伤用户轮），并在
+		// 有界窗口内等本轮自己的结果——超时前已写出可见消息的主动轮仍计
+		// sent；没有结果（已落定但结果丢失/仍在跑）按未发送 fail closed。
+		slog.Warn("wake: full turn did not finish in time, cancelling", "intent", it.ID, "turn_wait", wait.String())
 		r.mgr.CancelProactive(key)
-		r.waitIdle(key, r.cfg.CancelWait)
+		res, ok = awaitProactive(context.Background(), done, r.cfg.CancelWait)
+		if !ok {
+			slog.Warn("wake: proactive turn result unavailable, treating as silent", "intent", it.ID)
+		}
 	}
-	var sent bool
-	var tokens int
-	if r.raw != nil {
-		sent, tokens = replySinceRaw(r.rawHistory(ctx, key, sid), beforeRaw)
-	} else {
-		sent, tokens = replySince(r.load(ctx, key, sid), beforeView)
+	// 实际送达/落定时刻用于 final_turn 审计与最小间隔/跨日上限：完整轮+gate
+	// 最长可拖数分钟，不能用 Handle 开始时刻。
+	deliveredAt := r.cfg.Now()
+	sent := ok && res.Committed
+	tokens := 0
+	if sent {
+		tokens = res.Tokens
 	}
 	outcome = OutcomeSilent
 	if !sent {
@@ -340,7 +345,7 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 		// 残留 assistant/tool 行，重启 LoadHistory 也不会再加载）；这里补一条
 		// wake_log rollback 事件与服务端日志，成功轮不写。
 		r.log(ctx, LogEntry{
-			At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
+			At: deliveredAt, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
 			Stage: StageRollback, Outcome: OutcomeSilent,
 		})
 		slog.Info("wake: proactive turn produced no visible output, history rolled back",
@@ -349,20 +354,20 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	backoff := r.backoffOf(ctx, it)
 	if sent {
 		outcome = OutcomeSent
-		if b, err := r.recordSend(ctx, it, now); err == nil {
+		if b, err := r.recordSend(ctx, it, deliveredAt); err == nil {
 			backoff = b
 		} else {
 			slog.Warn("wake: update backoff failed", "intent", it.ID, "err", err)
 		}
 	}
-	if updated, err := r.store.SetIntentState(ctx, it.ID, StateDone, now); err != nil {
+	if updated, err := r.store.SetIntentState(ctx, it.ID, StateDone, deliveredAt); err != nil {
 		slog.Warn("wake: mark done failed", "intent", it.ID, "err", err)
 	} else if !updated {
 		// 已被其它路径终结（清扫/清理）：不翻转终结态，只记告警。
 		slog.Warn("wake: intent already finalized before done", "intent", it.ID)
 	}
 	r.log(ctx, LogEntry{
-		At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
+		At: deliveredAt, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
 		Stage: StageTurn, Outcome: outcome, TurnTokens: tokens, Backoff: backoff,
 	})
 	slog.Info("wake: full turn finished", "intent", it.ID, "outcome", outcome, "turn_tokens", tokens)
@@ -520,67 +525,6 @@ func (r *Runner) load(ctx context.Context, key runner.ChatKey, sid string) []age
 	return msgs
 }
 
-// rawHistory 读原始行（含控制行与 Usage）；不支持或失败返回 nil。
-func (r *Runner) rawHistory(ctx context.Context, key runner.ChatKey, sid string) []agent.Message {
-	if r.raw == nil || sid == "" {
-		return nil
-	}
-	sctx := scope.WithSession(scope.WithScope(ctx, scope.Scope{
-		TenantID: key.TenantID, SubjectID: key.SubjectID,
-		Workspace: r.cfg.Workspace, ChatID: key.ChatID, SessionID: sid,
-	}), sid)
-	rows, err := r.raw.LoadRawHistory(sctx, sid)
-	if err != nil {
-		slog.Warn("wake: load raw history failed", "chat", key.ChatID, "err", err)
-		return nil
-	}
-	return rows
-}
-
-func maxRowID(rows []agent.Message) int64 {
-	var maxID int64
-	for _, m := range rows {
-		if m.ID > maxID {
-			maxID = m.ID
-		}
-	}
-	return maxID
-}
-
-// replySinceRaw 从原始行里判定本轮是否产出可见 assistant 文本并取 token。
-func replySinceRaw(rows []agent.Message, afterID int64) (sent bool, tokens int) {
-	for _, m := range rows {
-		if m.ID <= afterID {
-			continue
-		}
-		if m.Role != agent.RoleAssistant || m.Kind != agent.KindMessage {
-			continue
-		}
-		if u := m.Usage; u != nil {
-			tokens = u.Prompt + u.Completion
-		}
-		if strings.TrimSpace(m.Content) != "" {
-			sent = true
-		}
-	}
-	return sent, tokens
-}
-
-// waitIdle 等待槽位落定（取消生效、主动轮退出），最多 d；超时也返回，
-// 不阻塞收尾——被取消的主动轮在 agent 层不会再落任何可见消息。
-func (r *Runner) waitIdle(key runner.ChatKey, d time.Duration) {
-	if d <= 0 || r.mgr == nil {
-		return
-	}
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if !r.mgr.Active(context.Background(), key) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // gate 审计文本上限与消息重合判定窗口（字符）。
 const (
 	gateLogTextMaxRunes = 80
@@ -626,8 +570,9 @@ func overlapsMessages(text string, msgs []agent.Message, n int) bool {
 			continue
 		}
 		if len(mr) < n {
-			// 短消息：按整串与文本互相包含判定。
-			if strings.Contains(textStr, content) {
+			// 短消息：按整串与文本互相包含判定（text="在吗"、
+			// message="你在吗" 双方都短于 n，反向包含也算重合）。
+			if strings.Contains(textStr, content) || strings.Contains(content, textStr) {
 				return true
 			}
 			continue
@@ -699,65 +644,6 @@ func nextQuietStart(now time.Time, start, end string, loc *time.Location) time.T
 	return cand
 }
 
-// turnEndedSince 报告 beforeRaw 之后是否已写入本轮的 turn_end 控制行。主动
-// 轮失败/空输出会回滚自己写入的消息（隐藏 inject 行被删掉），槽位视图长度
-// 不再增长；turn_end 在回滚之后写出、行 id 单调递增，是"本轮已收尾"的可靠
-// 信号（不依赖原始消息行残留）。
-func (r *Runner) turnEndedSince(ctx context.Context, key runner.ChatKey, sid string, beforeRaw int64) bool {
-	if r.raw == nil || sid == "" {
-		return false
-	}
-	for _, m := range r.rawHistory(ctx, key, sid) {
-		if m.ID > beforeRaw && m.Kind == agent.KindTurnEnd {
-			return true
-		}
-	}
-	return false
-}
-
-// waitTurn 等这一轮跑完（槽位从忙转闲且本轮已收尾/已有输出），超时返回错误。
-func (r *Runner) waitTurn(ctx context.Context, key runner.ChatKey, sid string, before int, beforeRaw int64, wait time.Duration) error {
-	deadline := time.Now().Add(wait)
-	seenBusy := false
-	for {
-		active := r.mgr.Active(ctx, key)
-		if active {
-			seenBusy = true
-		}
-		if !active && (seenBusy || r.turnEndedSince(ctx, key, sid, beforeRaw) ||
-			len(r.load(ctx, key, sid)) > before) {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("wake: turn on %s did not finish within %s", key.ChatID, wait)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
-
-// replySince 判断本轮是否产出了用户可见的 assistant 文本，并取该轮 token。
-func replySince(msgs []agent.Message, before int) (sent bool, tokens int) {
-	if before > len(msgs) {
-		before = 0
-	}
-	for _, m := range msgs[before:] {
-		if m.Role != agent.RoleAssistant || m.Kind != agent.KindMessage {
-			continue
-		}
-		if u := m.Usage; u != nil {
-			tokens = u.Prompt + u.Completion
-		}
-		if strings.TrimSpace(m.Content) != "" {
-			sent = true
-		}
-	}
-	return sent, tokens
-}
-
 // buildTurnPrompt 组装主动轮注入文本：时间锚、意图证据、边界提醒与
 // 单条短消息约束；不含任何系统/定时器身份暴露。
 func buildTurnPrompt(it Intent, now time.Time, tz string) string {
@@ -779,4 +665,19 @@ func buildTurnPrompt(it Intent, now time.Time, tz string) string {
 - 本轮只读工具可用，不要执行任何写操作。
 </proactive_wake>`)
 	return b.String()
+}
+
+// awaitProactive 等本轮自己的提交结果；超时或 ctx 取消返回 ok=false（调用方
+// 按未发送 fail closed）。
+func awaitProactive(ctx context.Context, done <-chan runner.ProactiveResult, d time.Duration) (runner.ProactiveResult, bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		return res, true
+	case <-timer.C:
+		return runner.ProactiveResult{}, false
+	case <-ctx.Done():
+		return runner.ProactiveResult{}, false
+	}
 }

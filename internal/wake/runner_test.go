@@ -1055,6 +1055,10 @@ func TestGateLogRedactsShortMessageQuotes(t *testing.T) {
 	if !overlapsMessages("在吗", msgs, gateLogOverlapRunes) {
 		t.Fatal("2-rune text must match 2-rune message")
 	}
+	// #37 nit：双方都 <4 字的反向包含（text="在吗"、消息="你在吗"）。
+	if !overlapsMessages("在吗", []agent.Message{{Role: agent.RoleUser, Content: "你在吗"}}, gateLogOverlapRunes) {
+		t.Fatal("short text must match a longer short message containing it")
+	}
 	if !overlapsMessages("她在吗", msgs, gateLogOverlapRunes) {
 		t.Fatal("4+ rune text containing short message must match")
 	}

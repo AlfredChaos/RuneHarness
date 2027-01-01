@@ -229,6 +229,7 @@ func (s *slot) runTurn(in TurnInput) {
 		s.finishTurn(turnID, seq, started, "error", err, in.Proactive)
 		if in.Proactive {
 			s.finishProactiveEvents(false)
+			in.notifyProactive(ProactiveResult{})
 		}
 		return
 	}
@@ -248,8 +249,13 @@ func (s *slot) runTurn(in TurnInput) {
 
 	next, err := s.runner(turnCtx, baseHistory)
 	proactiveOK := false
+	proactiveRes := ProactiveResult{}
 	if in.Proactive {
 		proactiveOK = s.commitProactive(turnID, sessCtx, userID, beforeTurn, baseHistory, next, err)
+		proactiveRes = ProactiveResult{Committed: proactiveOK}
+		if proactiveOK {
+			proactiveRes.Tokens = proactiveTurnTokens(next, len(baseHistory))
+		}
 	} else {
 		s.commitUserTurn(baseHistory, next, err)
 	}
@@ -270,7 +276,40 @@ func (s *slot) runTurn(in TurnInput) {
 		// 只有成功产出可见正文的主动轮才把缓冲的事件送达订阅者；失败/空
 		// 输出/取消/畸形响应整段丢弃（turn_end 也不会广播，客户端无 toast）。
 		s.finishProactiveEvents(proactiveOK)
+		// 本轮结果按 turn 精确回传给调用方（wake.Runner）：在 busy 释放之前
+		// 发出，避免全局行号水位被后续用户轮污染。
+		in.notifyProactive(proactiveRes)
 	}
+}
+
+// notifyProactive 把主动轮结果非阻塞发给调用方（缓冲 1；调用方不等则丢弃）。
+func (in TurnInput) notifyProactive(res ProactiveResult) {
+	if !in.Proactive || in.ProactiveDone == nil {
+		return
+	}
+	select {
+	case in.ProactiveDone <- res:
+	default:
+	}
+}
+
+// proactiveTurnTokens 从本轮新增消息（next[start:]）取最终 assistant 的
+// usage 合计（与旧原始行扫描同口径：最后一个带 usage 的可见 assistant 获胜）。
+func proactiveTurnTokens(next []agent.Message, start int) int {
+	if start < 0 {
+		start = 0
+	}
+	tokens := 0
+	for i := start; i < len(next); i++ {
+		m := next[i]
+		if m.Role != agent.RoleAssistant || m.Kind != agent.KindMessage {
+			continue
+		}
+		if u := m.Usage; u != nil {
+			tokens = u.Prompt + u.Completion
+		}
+	}
+	return tokens
 }
 
 // hasVisibleAssistantSince 报告 next 自 start 之后是否追加了可见 assistant

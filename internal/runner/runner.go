@@ -225,6 +225,19 @@ type TurnInput struct {
 	// 用户可见消息）、不触发命名等轮次后置钩子。与 Hidden 组合使用；忙时
 	// Submit 直接拒绝（不排队），超时经 Manager.CancelProactive 撤销。
 	Proactive bool
+	// ProactiveDone 可选：主动轮落定（commitProactive 之后、busy 释放之前）
+	// 由 slot 非阻塞发送一次本轮结果。调用方用它精确拿本轮是否 sent 与
+	// token，不再扫描全局消息水位——避免把随后用户轮的回复算成本轮产出。
+	ProactiveDone chan<- ProactiveResult
+}
+
+// ProactiveResult 是一次主动轮的提交结果。
+type ProactiveResult struct {
+	// Committed=true 表示本轮产出可见 assistant 正文并保留历史（计 sent 与
+	// 退避/配额）；false 表示失败/空输出/取消/畸形响应已回滚（silent）。
+	Committed bool
+	// Tokens 是本轮产出 assistant 的 usage 合计（Committed=false 时为 0）。
+	Tokens int
 }
 
 // ProviderErrorMessage 是普通用户轮遇到 LLM provider 失败时下发的面客文案：

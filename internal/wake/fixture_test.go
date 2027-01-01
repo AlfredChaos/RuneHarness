@@ -422,6 +422,13 @@ type runnerFixture struct {
 
 func newRunnerFixture(t *testing.T) *runnerFixture {
 	t.Helper()
+	return newRunnerFixtureWithConfig(t, runner.Config{Workspace: testWS})
+}
+
+// newRunnerFixtureWithConfig 允许测试自定义 Manager 配置（如 QueueDepth>0
+// 以便在主动轮在跑时排队用户轮，模拟用户轮落进 waitTurn/CancelWait 窗口）。
+func newRunnerFixtureWithConfig(t *testing.T, mgrCfg runner.Config) *runnerFixture {
+	t.Helper()
 	loc := testLocation(t)
 	// 2027-03-01 15:00 上海：非安静时段
 	now := time.Date(2027, 3, 1, 15, 0, 0, 0, loc)
@@ -462,7 +469,7 @@ func newRunnerFixture(t *testing.T) *runnerFixture {
 			}, nil
 		},
 	}
-	mgr := runner.NewManager(runner.Config{Workspace: testWS}, h, rf.sess, rf.sess)
+	mgr := runner.NewManager(mgrCfg, h, rf.sess, rf.sess)
 	mgr.OnTurnComplete = func(runner.ChatKey, string) { rf.named.Add(1) }
 	rf.mgr = mgr
 	rf.baseRaw = len(rf.rawHistory())
@@ -535,4 +542,15 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) bool {
 		time.Sleep(5 * time.Millisecond)
 	}
 	return cond()
+}
+
+// maxRowID 返回消息行的最大 id（测试用种子水位）。
+func maxRowID(rows []agent.Message) int64 {
+	var maxID int64
+	for _, m := range rows {
+		if m.ID > maxID {
+			maxID = m.ID
+		}
+	}
+	return maxID
 }
