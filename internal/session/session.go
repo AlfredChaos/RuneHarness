@@ -77,6 +77,10 @@ type Store interface {
 	LogRequest(ctx context.Context, r agent.RequestLog) error
 	// LoadRequests 按 id 升序返回会话的请求留痕。
 	LoadRequests(ctx context.Context, sessionID string) ([]Request, error)
+	// LogCompactFailure 记录一次压缩失败现场（发送形态、原始响应、错误原文）。
+	LogCompactFailure(ctx context.Context, f CompactFailure) error
+	// LoadCompactFailures 按 id 升序返回会话的压缩失败记录。
+	LoadCompactFailures(ctx context.Context, sessionID string) ([]CompactFailure, error)
 	Close() error
 }
 
@@ -89,4 +93,16 @@ type Request struct {
 	Payload    string
 	Error      string
 	CreatedAt  time.Time
+}
+
+// CompactFailure 是一次压缩失败现场的落库记录：保留发送形态、原始响应与
+// 错误原文，供回放排查。
+type CompactFailure struct {
+	ID        int64
+	Reason    string
+	Class     string
+	Error     string
+	Payload   string
+	Response  string
+	CreatedAt time.Time
 }

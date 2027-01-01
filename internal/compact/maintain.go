@@ -10,6 +10,7 @@ import (
 
 	"runeharness/internal/agent"
 	"runeharness/internal/scope"
+	"runeharness/internal/session"
 )
 
 // maxFailures 是熔断阈值：摘要压缩连续失败 3 次后停手（plan §4.8，对齐 CC）。
@@ -127,6 +128,9 @@ func (c *Compactor) runSummary(ctx context.Context, view []agent.Message, st sta
 		st.Failures++
 		slog.Warn("compaction failed", "session", sessionOf(ctx), "reason", reason,
 			"class", failureClass(err), "failures", st.Failures, "tokens", Estimate(view, c.cfg.Overhead), "err", err)
+		if rerr := c.recordFailure(ctx, reason, failureClass(err), err.Error(), err); rerr != nil {
+			return view, errors.Join(err, rerr)
+		}
 		if serr := c.saveState(ctx, st); serr != nil {
 			return view, errors.Join(err, serr)
 		}
@@ -141,6 +145,24 @@ func (c *Compactor) runSummary(ctx context.Context, view []agent.Message, st sta
 		}
 	}
 	return next, nil
+}
+
+// recordFailure 把压缩失败现场（发送形态 + 原始响应/错误原文）落库，供回放排查。
+func (c *Compactor) recordFailure(ctx context.Context, reason, class, errText string, cause error) error {
+	var trace summaryTrace
+	var se *summaryError
+	if errors.As(cause, &se) {
+		trace = se.trace
+	}
+	f := session.CompactFailure{
+		Reason: reason, Class: class, Error: errText,
+		Payload: trace.Payload, Response: trace.Response,
+	}
+	if err := c.store.LogCompactFailure(ctx, f); err != nil {
+		slog.Warn("cannot persist compaction failure", "session", sessionOf(ctx), "err", err)
+		return fmt.Errorf("record compaction failure: %w", err)
+	}
+	return nil
 }
 
 // NoteLimit 把端点报出的真实窗口钳进有效配置（被动自愈）：内存与

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"runeharness/internal/agent"
@@ -73,6 +74,77 @@ func assertReplay(t *testing.T, st *sqlite.Store, ctx context.Context, final []a
 			t.Fatalf("request %d: replayed view hash differs", r.ID)
 		}
 	}
+}
+
+// 源头第 0 档在 loop 生效：>2K 参数在 assistant 落库前落 blob 换索引（工具
+// 执行仍拿原始参数）；>8KB 工具结果只留头尾预览 + 指针。
+type captureTool struct{ got string }
+
+func (captureTool) Spec() tools.Spec { return tools.Spec{Name: "run_command"} }
+
+func (c *captureTool) Run(_ context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", err
+	}
+	c.got = a.Command
+	return "HEAD-" + strings.Repeat("z", 20_000) + "-TAIL", nil
+}
+
+func TestLoopSourceTruncation(t *testing.T) {
+	c, st, ctx := newTestCompactor(t, &fakeLLM{})
+	tool := &captureTool{}
+	command := strings.Repeat("x", 3_000)
+	args, _ := json.Marshal(map[string]string{"command": command})
+	main := &scriptLLM{steps: []func() (agent.Response, error){
+		respond(agent.Message{ToolCalls: []agent.ToolCall{
+			{ID: "t1", Name: "run_command", Arguments: args},
+		}}, agent.FinishReasonToolCalls),
+		respond(agent.Message{Content: "done"}, agent.FinishReasonStop),
+	}}
+	a := agent.New(main, tools.NewRegistry(tool), 5)
+	a.Rec, a.Requests, a.Compactor = st, st, c
+	hist := recordAll(t, st, ctx,
+		agent.Message{Role: agent.RoleSystem, Content: "sys"},
+		agent.Message{Role: agent.RoleUser, Content: "go"})
+	final, err := a.Run(ctx, hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tool.got != command {
+		t.Fatalf("tool executed with truncated args: %d chars", len(tool.got))
+	}
+	var storedArgs string
+	var result agent.Message
+	for _, m := range final {
+		for _, tc := range m.ToolCalls {
+			if tc.ID == "t1" {
+				var fields map[string]string
+				if err := json.Unmarshal(tc.Arguments, &fields); err != nil {
+					t.Fatalf("stored args must stay valid JSON: %v", err)
+				}
+				storedArgs = fields["command"]
+			}
+		}
+		if m.ToolCallID == "t1" {
+			result = m
+		}
+	}
+	if !strings.HasPrefix(storedArgs, argsPrefix) || !strings.Contains(storedArgs, "blob://") {
+		t.Fatalf("assistant args were not offloaded at source: %q", storedArgs)
+	}
+	ref := strings.TrimSuffix(strings.Split(storedArgs, "blob://")[1], ">")
+	if full, err := st.LoadBlob(ctx, ref); err != nil || full != string(args) {
+		t.Fatalf("offloaded args blob = %d chars, %v", len(full), err)
+	}
+	if !strings.HasPrefix(result.Content, "<persisted-output") || len(result.Content) >= truncateThreshold ||
+		!strings.Contains(result.Content, "HEAD-") || !strings.Contains(result.Content, "-TAIL") {
+		t.Fatalf("20KB tool result = %d chars, not a head/tail pointer: %.80q",
+			len(result.Content), result.Content)
+	}
+	assertReplay(t, st, ctx, final)
 }
 
 // 模型发起压缩（plan §4.7）：同组其它调用先执行，compact 结果行落在尾部末尾，

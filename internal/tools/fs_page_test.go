@@ -67,6 +67,41 @@ func (f fakeBlobs) LoadBlob(_ context.Context, ref string) (string, error) {
 	return "", errors.New("not found")
 }
 
+// .db 与二进制文件（NUL / 非法 UTF-8）直接拒绝：0 字节进入上下文，
+// 错误文案指向 memory read；blob:// 读到二进制内容同样拒绝。
+func TestReadFileRejectsBinaryAndDB(t *testing.T) {
+	ws := t.TempDir()
+	dbPath := filepath.Join(ws, "memory.db")
+	if err := os.WriteFile(dbPath, []byte("SQLite format 3\x00payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := scopedCtx(ws)
+	for _, path := range []string{"memory.db", dbPath} {
+		if out, err := (ReadFile{}).Run(ctx, json.RawMessage(`{"path":"`+path+`"}`)); err == nil || out != "" {
+			t.Fatalf("read %q: out=%q err=%v, want refusal", path, out, err)
+		} else if !strings.Contains(err.Error(), "memory read") {
+			t.Fatalf("read %q error must mention memory read: %v", path, err)
+		}
+	}
+
+	binPath := filepath.Join(ws, "blob.dat")
+	if err := os.WriteFile(binPath, []byte("abc\x00def"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := (ReadFile{}).Run(ctx, json.RawMessage(`{"path":"blob.dat"}`)); err == nil || out != "" {
+		t.Fatalf("binary read: out=%q err=%v, want refusal", out, err)
+	} else if !strings.Contains(err.Error(), "memory read") {
+		t.Fatalf("binary error must mention memory read: %v", err)
+	}
+
+	r := ReadFile{Blobs: fakeBlobs{"b1": "bad\x00blob", "b2": string([]byte{0xff, 0xfe})}}
+	for _, ref := range []string{"blob://b1", "blob://b2"} {
+		if out, err := r.Run(ctx, json.RawMessage(`{"path":"`+ref+`"}`)); err == nil || out != "" {
+			t.Fatalf("blob %s: out=%q err=%v, want refusal", ref, out, err)
+		}
+	}
+}
+
 // blob:// 走 Store 查询并同样分页；没有 BlobReader 时报错。
 func TestReadFileBlobScheme(t *testing.T) {
 	ctx := scopedCtx(t.TempDir())

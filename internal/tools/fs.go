@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,16 @@ func resolvePath(ctx context.Context, p string) (string, error) {
 		full = filepath.Join(filepath.Clean(sc.Workspace), full)
 	}
 	return full, nil
+}
+
+// checkTextContent 拒绝把二进制内容送进上下文：NUL 字节或非合法 UTF-8 一律
+// 拒绝，错误文案指向 memory 工具（读记忆正文的正确通道）。
+func checkTextContent(path string, data []byte) error {
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return fmt.Errorf("cannot read binary file %q: binary content is not loaded into context; "+
+			"for memory contents use the memory tool (memory read name=<slug>) instead", path)
+	}
+	return nil
 }
 
 // cutRunes 把 s 截到不超过 n 字节，且不切断 UTF-8 字符。
@@ -204,14 +215,24 @@ func (r ReadFile) Run(ctx context.Context, raw json.RawMessage) (string, error) 
 		if err != nil {
 			return "", err
 		}
+		if err := checkTextContent(args.Path, []byte(text)); err != nil {
+			return "", err
+		}
 		return page(text, args.Offset, args.Limit)
 	}
 	p, err := resolvePath(ctx, args.Path)
 	if err != nil {
 		return "", err
 	}
+	if strings.EqualFold(filepath.Ext(p), ".db") {
+		return "", fmt.Errorf("cannot read database file %q: database contents are not loaded into context; "+
+			"use the memory tool (memory read name=<slug>) instead", args.Path)
+	}
 	data, err := os.ReadFile(p)
 	if err != nil {
+		return "", err
+	}
+	if err := checkTextContent(args.Path, data); err != nil {
 		return "", err
 	}
 	return page(string(data), args.Offset, args.Limit)

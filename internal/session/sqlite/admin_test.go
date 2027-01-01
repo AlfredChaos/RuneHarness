@@ -115,7 +115,7 @@ func TestPurgeChatsKeepsKeepList(t *testing.T) {
 	}
 	want := map[string]int{
 		"messages": 2, "sessions": 2, "chat_bindings": 2, // main(bear) + smoke-c2(qq)
-		"blobs": 0, "session_state": 0, "requests": 0, "session_leases": 0,
+		"blobs": 0, "session_state": 0, "requests": 0, "compact_failures": 0, "session_leases": 0,
 	}
 	for table, n := range want {
 		if got := countRows(t, s, table); got != n {

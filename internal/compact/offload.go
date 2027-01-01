@@ -168,6 +168,16 @@ func (c *Compactor) offloadArgs(ctx context.Context, calls []agent.ToolCall) ([]
 	return out, changed, nil
 }
 
+// OffloadArgs 是源头第 0 档的参数截断入口（agent.Compactor）：超过 2K 的
+// 顶层字符串参数落 blob、原位换索引；无变化时原样返回。
+func (c *Compactor) OffloadArgs(ctx context.Context, calls []agent.ToolCall) ([]agent.ToolCall, error) {
+	out, changed, err := c.offloadArgs(ctx, calls)
+	if err != nil || !changed {
+		return calls, err
+	}
+	return out, nil
+}
+
 // staleKey 返回判定"被较新调用取代"的键；不参与过期判定的工具返回 ""。
 func staleKey(tc agent.ToolCall) string {
 	var args struct {

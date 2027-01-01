@@ -150,8 +150,12 @@ func TestMaintainSummarizesAndRolls(t *testing.T) {
 // 模型入口返回 ErrCircuitOpen；/compact 照常执行，成功后清零。
 func TestBreaker(t *testing.T) {
 	llm := &fakeLLM{
-		errs:    []error{errBoom},
-		replies: []string{"", "no summary section here", "SUMMARY:\n" + big(500_000)},
+		errs: []error{errBoom},
+		replies: []string{
+			"",                                                    // call 0: errBoom
+			"no summary section here", "still no summary section", // call 1 + retry
+			"SUMMARY:\n" + big(500_000), // call 3: ineffective summary
+		},
 	}
 	c, st, ctx := newTestCompactor(t, llm)
 	// 22 轮：粗估 ~98K，介于强制压缩线 95K 与阻断线 108K 之间
@@ -171,7 +175,7 @@ func TestBreaker(t *testing.T) {
 	if st, _ := c.loadState(ctx); st.Failures != 3 {
 		t.Fatalf("failures = %d, want 3", st.Failures)
 	}
-	if _, err := c.Maintain(ctx, view); err != nil || llm.calls() != 3 {
+	if _, err := c.Maintain(ctx, view); err != nil || llm.calls() != 4 {
 		t.Fatalf("open circuit: Maintain err=%v, calls=%d (want no new call)", err, llm.calls())
 	}
 	if _, err := c.Compact(ctx, view, "model"); !errors.Is(err, ErrCircuitOpen) {
