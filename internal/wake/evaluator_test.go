@@ -74,9 +74,24 @@ func TestEvaluateDropsExpiredAndNeverReplaysAfterRestart(t *testing.T) {
 	if sf.intentState(queuedExpired.ID) != StateDropped {
 		t.Fatalf("crashed queued expired state = %s, want dropped", sf.intentState(queuedExpired.ID))
 	}
+	// 两个过期意图各一条 dropped 审计：queued 过期由 SweepQueuedExpired 记，
+	// pending 过期由评估器记（审计链完整，都能看到 expired 原因）。
 	logs := sf.logs()
-	if len(logs) != 1 || logs[0].HardFilterReason != ReasonExpired || logs[0].Outcome != OutcomeDropped {
-		t.Fatalf("expired log = %+v", logs)
+	if len(logs) != 2 {
+		t.Fatalf("expired logs = %d, want 2: %+v", len(logs), logs)
+	}
+	byIntent := map[string]LogEntry{}
+	for _, l := range logs {
+		byIntent[l.IntentID] = l
+		if l.HardFilterReason != ReasonExpired || l.Outcome != OutcomeDropped {
+			t.Fatalf("expired log = %+v", l)
+		}
+	}
+	if _, ok := byIntent[queuedExpired.ID]; !ok {
+		t.Fatalf("swept queued-expired intent missing audit log: %+v", logs)
+	}
+	if _, ok := byIntent[expired.ID]; !ok {
+		t.Fatalf("pending expired intent missing audit log: %+v", logs)
 	}
 
 	// 重启：新 evaluator（新连接）再评估，仍然不补发、不重复记日志
@@ -91,7 +106,7 @@ func TestEvaluateDropsExpiredAndNeverReplaysAfterRestart(t *testing.T) {
 	if got := ev2.Evaluate(now.Add(time.Minute)); len(got) != 0 || len(enq) != 0 {
 		t.Fatalf("restart must not replay expired intents: got=%v enq=%v", got, enq)
 	}
-	if got := len(sf.logs()); got != 1 {
+	if got := len(sf.logs()); got != 2 {
 		t.Fatalf("restart grew logs to %d: %+v", got, sf.logs())
 	}
 }

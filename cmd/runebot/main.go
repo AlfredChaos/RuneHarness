@@ -211,9 +211,11 @@ func main() {
 	// bot 工具面（issue #14）：只保留只读 memory、cron 三件套与
 	// get_current_time；run_command/文件读写/后台任务/compact/子代理/todo
 	// 不进 bot，运维能力留给独立的 admin bot。
-	// 主动唤醒打开时额外注册 wake_note（默认关闭不注册，行为与之前一致）。
+	// 主动唤醒打开且 cron 调度可用时额外注册 wake_note：默认关闭不注册；
+	// RUNE_PROACTIVE=1 但 RUNE_CRON=0 时没有评估器，意图永远不会被评估，
+	// 也不注册（与 wakeRun 创建条件一致）。
 	botToolSet := botTools(mem, cronStore)
-	if wakeStore != nil {
+	if wakeStore != nil && cronSched != nil {
 		botToolSet = append(botToolSet, wake.NoteTool{S: wakeStore, Limits: wakeLimits})
 	}
 	registry := tools.NewRegistry(botToolSet...)

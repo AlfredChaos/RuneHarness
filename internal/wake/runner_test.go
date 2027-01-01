@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -411,6 +412,11 @@ func TestProactiveTurnToolWhitelistOnlyReadOnly(t *testing.T) {
 	if len(specs) != 2 || specs[0] != "get_current_time" || specs[1] != "memory" {
 		t.Fatalf("proactive turn specs = %v, want [get_current_time memory]", specs)
 	}
+	// memory schema 的 op 枚举必须是只读四项（不暴露 propose/forget/save/revert）
+	full := rf.harnessLLM.specsFullAt(0)
+	if got := memoryOpEnum(t, full, "memory"); !slices.Equal(got, []string{"read", "list", "about", "history"}) {
+		t.Fatalf("proactive memory op enum = %v, want read/list/about/history", got)
+	}
 	// 只读 memory op 被执行；写 op 与其它工具被硬拒绝（未到达 registry）
 	if got := rf.spies["memory"].count(); got != 1 {
 		t.Fatalf("memory spy calls = %d, want 1 (only read)", got)
@@ -526,5 +532,255 @@ func TestDeliverySkipsWhenGateCapReachedBetweenEvaluateAndDelivery(t *testing.T)
 	}
 	if st := rf.intentState(id); st != StateDropped {
 		t.Fatalf("state = %s, want dropped", st)
+	}
+}
+
+// gate 之后、Submit 之前必须复查硬过滤：gate 是一次 LLM 调用（最长 45s），
+// 等待期间用户回来/意图过期/设置静音/chat 变忙都必须丢弃，绝不投递。
+func TestGateDelayRecheckDropsBeforeSubmit(t *testing.T) {
+	key := runner.ChatKey{TenantID: testTenant, Channel: testChannel, ChatID: testChat, SubjectID: testSubject}
+	cases := []struct {
+		name   string
+		during func(rf *runnerFixture)
+		reason string
+	}{
+		{
+			name:   "user_returns_during_gate",
+			during: func(rf *runnerFixture) { rf.setLastUserAt(rf.sid, rf.now.Add(-time.Minute)) },
+			reason: ReasonActiveConv,
+		},
+		{
+			name:   "intent_expires_during_gate",
+			during: func(rf *runnerFixture) { rf.now = rf.now.Add(2 * time.Hour) },
+			reason: ReasonExpired,
+		},
+		{
+			name: "muted_during_gate",
+			during: func(rf *runnerFixture) {
+				if err := rf.w.PutSettings(context.Background(), testTenant, testChat, Settings{Muted: true}); err != nil {
+					rf.t.Fatal(err)
+				}
+			},
+			reason: ReasonMuted,
+		},
+		{
+			name: "chat_busy_during_gate",
+			during: func(rf *runnerFixture) {
+				// 另一轮正交火：提交一个阻塞的用户轮，gate 返回时槽位仍忙
+				rf.harnessLLM.setBlock(true)
+				if err := rf.mgr.Submit(context.Background(), key, runner.TurnInput{Prompt: "在吗"}); err != nil {
+					rf.t.Fatal(err)
+				}
+				if !waitFor(t, time.Second, func() bool { return rf.mgr.ActiveChat(testTenant, testChannel, testChat) }) {
+					rf.t.Fatal("user turn did not become active")
+				}
+			},
+			reason: ReasonChatBusy,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rf := newRunnerFixture(t)
+			id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+			rf.gateLLM.setHook(func() { tc.during(rf) })
+			rf.gateLLM.push(gateGoReply(), nil)
+			rf.harnessLLM.push(replyText("这条绝不能发出去", nil), nil)
+			rf.handle(id)
+
+			if n := rf.gateLLM.callCount(); n != 1 {
+				t.Fatalf("gate should run once, calls=%d", n)
+			}
+			if n := rf.proactiveRuns.Load(); n != 0 {
+				t.Fatalf("proactive full turn must not start after gate-delay drop, proactiveRuns=%d", n)
+			}
+			if rows := rf.assistantRows(); len(rows) != 0 {
+				t.Fatalf("no assistant message may be written, got %+v", rows)
+			}
+			if st := rf.intentState(id); st != StateDropped {
+				t.Fatalf("state = %s, want dropped", st)
+			}
+			logs := rf.logs()
+			last := logs[len(logs)-1]
+			if last.Stage != StageDelivery || last.HardFilterReason != tc.reason || last.Outcome != OutcomeDropped {
+				t.Fatalf("delivery log = %+v, want %s", last, tc.reason)
+			}
+			if tc.name == "chat_busy_during_gate" {
+				rf.harnessLLM.setBlock(false)
+				_ = rf.mgr.Interrupt(context.Background(), key)
+				if !waitFor(t, 2*time.Second, func() bool { return !rf.mgr.ActiveChat(testTenant, testChannel, testChat) }) {
+					t.Fatal("busy user turn did not terminate")
+				}
+			}
+		})
+	}
+}
+
+// 完整轮超时：撤销仍在跑的主动轮（尊重取消的慢响应被中断），记 silent，
+// 不产生可见消息、不计退避。
+func TestFullTurnTimeoutCancelsProactiveTurn(t *testing.T) {
+	rf := newRunnerFixture(t)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.run.cfg.TurnWait = 60 * time.Millisecond
+	rf.run.cfg.CancelWait = 500 * time.Millisecond
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.setBlock(true)
+
+	done := make(chan struct{})
+	go func() { defer close(done); rf.handle(id) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Handle did not return after TurnWait")
+	}
+	if n := rf.runs.Load(); n != 1 {
+		t.Fatalf("full turn should have started once, runs=%d", n)
+	}
+	if !waitFor(t, time.Second, func() bool {
+		return !rf.mgr.ActiveChat(testTenant, testChannel, testChat)
+	}) {
+		t.Fatal("timed-out proactive turn was not cancelled (slot still busy)")
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	if rows := rf.assistantRows(); len(rows) != 0 {
+		t.Fatalf("cancelled proactive turn must leave no assistant message: %+v", rows)
+	}
+	st, _ := rf.w.Settings(context.Background(), testTenant, testChat)
+	if st.Backoff != 0 {
+		t.Fatalf("silent timeout must not increment backoff: %d", st.Backoff)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageTurn || last.Outcome != OutcomeSilent || last.Backoff != 0 {
+		t.Fatalf("timeout log = %+v", last)
+	}
+}
+
+// 完整轮超时，但慢模型无视取消、稍后才返回文本：agent 层取消守卫必须
+// 拦截，超时记 silent 之后绝不能有可见消息冒出来（配额不能漏记可见输出）。
+func TestFullTurnTimeoutLateOutputIsNotVisible(t *testing.T) {
+	rf := newRunnerFixture(t)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	rf.run.cfg.TurnWait = 40 * time.Millisecond
+	rf.run.cfg.CancelWait = 60 * time.Millisecond
+	rf.gateLLM.push(gateGoReply(), nil)
+	rf.harnessLLM.setDelay(200 * time.Millisecond)
+	rf.harnessLLM.push(replyText("迟到的消息不该出现", nil), nil)
+	rf.handle(id)
+
+	// 等慢模型返回、槽位落定
+	if !waitFor(t, 2*time.Second, func() bool {
+		return !rf.mgr.ActiveChat(testTenant, testChannel, testChat) && rf.harnessLLM.callCount() == 1
+	}) {
+		t.Fatal("slow turn did not settle")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if rows := rf.assistantRows(); len(rows) != 0 {
+		t.Fatalf("late output after timeout must not become visible: %+v", rows)
+	}
+	if st := rf.intentState(id); st != StateDone {
+		t.Fatalf("state = %s, want done", st)
+	}
+	st, _ := rf.w.Settings(context.Background(), testTenant, testChat)
+	if st.Backoff != 0 {
+		t.Fatalf("silent timeout must not increment backoff: %d", st.Backoff)
+	}
+	logs := rf.logs()
+	last := logs[len(logs)-1]
+	if last.Stage != StageTurn || last.Outcome != OutcomeSilent {
+		t.Fatalf("timeout log = %+v", last)
+	}
+}
+
+// CancelProactive 只取消主动轮：正在跑的用户轮不会被误伤。
+func TestCancelProactiveDoesNotKillUserTurn(t *testing.T) {
+	rf := newRunnerFixture(t)
+	key := runner.ChatKey{TenantID: testTenant, Channel: testChannel, ChatID: testChat, SubjectID: testSubject}
+	rf.harnessLLM.setBlock(true)
+	if err := rf.mgr.Submit(context.Background(), key, runner.TurnInput{Prompt: "在吗"}); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(t, time.Second, func() bool {
+		return rf.mgr.Active(context.Background(), key) && rf.harnessLLM.callCount() == 1
+	}) {
+		t.Fatal("user turn did not start")
+	}
+	if rf.mgr.CancelProactive(key) {
+		t.Fatal("CancelProactive must not cancel a user turn")
+	}
+	if !rf.mgr.Active(context.Background(), key) {
+		t.Fatal("user turn must still be running after CancelProactive")
+	}
+	// 主动轮忙时 Submit 直接拒绝（不排队）
+	err := rf.mgr.Submit(context.Background(), key, runner.TurnInput{Prompt: "hidden", Hidden: true, Proactive: true})
+	if err == nil {
+		t.Fatal("proactive Submit on busy slot must be rejected")
+	}
+	if err := rf.mgr.Interrupt(context.Background(), key); err != nil {
+		t.Fatalf("Interrupt = %v", err)
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return !rf.mgr.Active(context.Background(), key) }) {
+		t.Fatal("user turn did not terminate after Interrupt")
+	}
+}
+
+// gate 审计文本（why/angle）不能携带最近消息正文：与消息共享 >=4 字符
+// 连续片段时整段替换为 [redacted]；正常短句保留并截断到 80 字。
+func TestGateLogRedactsMessageQuotes(t *testing.T) {
+	rf := newRunnerFixture(t)
+	id := rf.queuedIntent(rf.now.Add(-time.Minute), rf.now.Add(time.Hour)).ID
+	// 理由/角度都引用种子消息（用户"我今天身体很不舒服"、熊"先好好休息"）
+	rf.gateLLM.push(replyText(`{"go":true,"why":"她说身体很不舒服，应该关心","angle":"先好好休息一下吧"}`, nil), nil)
+	rf.harnessLLM.push(replyText("", nil), nil)
+	rf.handle(id)
+	logs := rf.logs()
+	var gate *LogEntry
+	for i := range logs {
+		if logs[i].Stage == StageGate {
+			gate = &logs[i]
+		}
+	}
+	if gate == nil {
+		t.Fatal("missing gate log")
+	}
+	if gate.GateReason != gateLogRedacted || gate.GateAngle != gateLogRedacted {
+		t.Fatalf("quoted message text must be redacted: reason=%q angle=%q", gate.GateReason, gate.GateAngle)
+	}
+	for _, col := range rf.logTextColumns() {
+		for _, frag := range []string{"身体很不舒服", "先好好休息", "应该关心", "一下吧"} {
+			if strings.Contains(col, frag) {
+				t.Fatalf("wake_log leaked message quote %q in %q", frag, col)
+			}
+		}
+	}
+
+	// 第二条：正常短句保留，超长截断到 80 字（+ 省略号）
+	rf2 := newRunnerFixture(t)
+	id2 := rf2.queuedIntent(rf2.now.Add(-time.Minute), rf2.now.Add(time.Hour)).ID
+	rf2.gateLLM.push(replyText(`{"go":true,"why":"时机合适，可以自然问问","angle":"`+strings.Repeat("随", 200)+`"}`, nil), nil)
+	rf2.harnessLLM.push(replyText("", nil), nil)
+	rf2.handle(id2)
+	var gate2 *LogEntry
+	logs2 := rf2.logs()
+	for i := range logs2 {
+		if logs2[i].Stage == StageGate {
+			gate2 = &logs2[i]
+		}
+	}
+	if gate2 == nil {
+		t.Fatal("missing gate log")
+	}
+	if gate2.GateReason != "时机合适，可以自然问问" {
+		t.Fatalf("plain gate reason should be kept: %q", gate2.GateReason)
+	}
+	if got := len([]rune(gate2.GateAngle)); got > gateLogTextMaxRunes+1 {
+		t.Fatalf("gate angle not truncated: %d runes", got)
+	}
+	if !strings.HasSuffix(gate2.GateAngle, "…") {
+		t.Fatalf("truncated gate angle should end with ellipsis: %q", gate2.GateAngle)
+	}
+	if strings.Contains(gate2.GateAngle, "身体") {
+		t.Fatalf("unexpected content: %q", gate2.GateAngle)
 	}
 }

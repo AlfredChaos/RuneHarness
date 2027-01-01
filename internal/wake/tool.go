@@ -103,6 +103,11 @@ func (t NoteTool) Run(ctx context.Context, raw json.RawMessage) (string, error) 
 		lim = DefaultLimits()
 	}
 	loc := lim.Location()
+	// 本地时间按该 chat 的时区解释：chat_settings.tz 覆盖全局默认（与评估器/
+	// 投递侧 tzFor 同一口径），否则用户说"18:00"会按错误时区落库。
+	if st, serr := t.S.Settings(ctx, sc.TenantID, sc.ChatID); serr == nil && st.TZ != "" {
+		loc = locationOf(st.TZ, lim.TZ)
+	}
 	now := time.Now()
 	if t.Now != nil {
 		now = t.Now()

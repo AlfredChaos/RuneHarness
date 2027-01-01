@@ -284,6 +284,10 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 	turn := newTurnBudget()
 	proactive := IsProactiveTurn(ctx)
 	for step := 0; step < a.maxSteps; step++ {
+		// 主动轮被取消（如超时撤销）后立刻退出：不再发起调用、不落任何消息。
+		if proactive && ctx.Err() != nil {
+			return history, &InterruptedError{}
+		}
 		// 每次调用 LLM 前过 PreChat hook：返回非空则注入为 user 消息
 		//（如 todo nag reminder）。主动轮跳过 PreChat 注入（todo nag / 压缩
 		// 提醒 / bg 通知都不该混进主动搭话）——主动轮不是上下文维护轮。
@@ -309,7 +313,7 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 		}
 		specs := turn.specs(a.registry)
 		if proactive {
-			specs = proactiveSpecs(specs)
+			specs = ProactiveSpecs(specs)
 		}
 		resp, err := a.chat(ctx, history, specs)
 		// 上下文超限：做一次 reactive 压缩后重试一次；仍失败就上抛——
@@ -364,7 +368,11 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 		}
 		msg := resp.Message
 		// 主动轮静默口径：空输出或异常终止不落库、不进历史——主动唤醒失败
-		// 必须静默，不能像 cron 那样写"定时任务失败"说明。
+		// 必须静默，不能像 cron 那样写"定时任务失败"说明。模型无视 ctx 取消
+		// 仍返回响应时同样不落库：取消后绝不能让消息在超时记账之后变可见。
+		if proactive && ctx.Err() != nil {
+			return history, &InterruptedError{}
+		}
 		if IsProactiveTurn(ctx) {
 			if resp.FinishReason != FinishReasonStop && resp.FinishReason != "" &&
 				resp.FinishReason != FinishReasonToolCalls {
@@ -378,7 +386,9 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 		// 本批执行用原始参数（截断后的索引参数不可执行）；落库与后续发送形态
 		// 用源头截断后的参数。
 		execCalls := msg.ToolCalls
-		if a.Compactor != nil && len(msg.ToolCalls) > 0 {
+		// 主动轮跳过压缩维护：OffloadArgs 会写 session blob 并改写落库参数，
+		// 主动轮不允许产生这类副作用（与跳过 Maintain/Compact 同口径）。
+		if !proactive && a.Compactor != nil && len(msg.ToolCalls) > 0 {
 			shrunk, err := a.Compactor.OffloadArgs(context.WithoutCancel(ctx), msg.ToolCalls)
 			if err != nil {
 				return history, err
@@ -517,8 +527,10 @@ func (a *Agent) Run(ctx context.Context, history []Message) ([]Message, error) {
 				Content: "error: execution interrupted", IsError: true})
 			compactCall = nil
 		}
-		if a.Compactor != nil {
-			// 规范化写 blob 属于"已发生事实"的持久化，不随中断取消。
+		// 主动轮跳过 Backfill（会写 session blob / 改写入库结果），只保留原始
+		// 工具结果进入历史；普通轮行为不变（写 blob 属于已发生事实的持久化，
+		// 不随中断取消）。
+		if !proactive && a.Compactor != nil {
 			var err error
 			if results, err = a.Compactor.Backfill(context.WithoutCancel(ctx), calls, results); err != nil {
 				return history, err

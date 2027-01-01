@@ -42,7 +42,9 @@ type RunnerConfig struct {
 	Workspace string
 	// TurnWait 是完整轮等待上限；主动轮不等待 10 分钟（人可能已经回来）。
 	TurnWait time.Duration
-	Now      func() time.Time
+	// CancelWait 是超时撤销主动轮后等待槽位落定的上限（默认 2s）。
+	CancelWait time.Duration
+	Now        func() time.Time
 }
 
 // Runner 是主动唤醒的投递侧：复查硬过滤 → 便宜 gate → GO 才提交隐藏
@@ -75,6 +77,9 @@ func NewRunner(store *Store, mgr *runner.Manager, sess runner.SessionStore,
 	}
 	if cfg.TurnWait <= 0 {
 		cfg.TurnWait = 2 * time.Minute
+	}
+	if cfg.CancelWait <= 0 {
+		cfg.CancelWait = 2 * time.Second
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -153,39 +158,66 @@ func (r *Runner) Handle(ctx context.Context, ev cron.Event) error {
 	}
 	r.log(ctx, LogEntry{
 		At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
-		Stage: StageGate, GateResult: gateResult(dec.Go), GateReason: dec.Why,
-		GateAngle: dec.Angle, GateLatencyMS: int(dec.Latency / time.Millisecond),
-		GateTokens: dec.Tokens, Outcome: outcome,
+		Stage: StageGate, GateResult: gateResult(dec.Go),
+		GateReason:    sanitizeGateLogText(dec.Why, recent),
+		GateAngle:     sanitizeGateLogText(dec.Angle, recent),
+		GateLatencyMS: int(dec.Latency / time.Millisecond),
+		GateTokens:    dec.Tokens, Outcome: outcome,
 	})
 	if !dec.Go {
 		slog.Info("wake: gate skip", "intent", it.ID, "latency_ms", dec.Latency.Milliseconds(), "tokens", dec.Tokens)
 		return nil
 	}
 
-	// GO：跑完整轮（提交隐藏 prompt；slot 按 Proactive 收窄工具面、
-	// 抑制空/失败输出并跳过命名）。
+	// GO：投递前最终复查。gate 是一次模型调用（最长 45s），等待期间用户
+	// 可能已经回来、活跃对话窗口触发、意图过期、设置静音或 chat 变忙——
+	// 复查不过直接丢弃，绝不提交完整轮。
+	now = r.cfg.Now()
+	fresh, err := r.store.GetIntent(ctx, it.ID)
+	if err != nil {
+		slog.Warn("wake: reload intent failed", "intent", it.ID, "err", err)
+		r.drop(ctx, it, now, "recheck_error")
+		return nil
+	}
+	if fresh.State != StateQueued {
+		// 状态已被其它路径推进（如 SweepQueuedExpired 已标 dropped 并记
+		// 日志）：不再投递，也不重复写日志。
+		slog.Info("wake: intent state changed before delivery", "intent", it.ID, "state", fresh.State)
+		return nil
+	}
+	it = fresh
+	ok, reason, err = r.check(ctx, it, now)
+	if err != nil {
+		slog.Warn("wake: recheck failed", "intent", it.ID, "err", err)
+		r.drop(ctx, it, now, "recheck_error")
+		return nil
+	}
+	if !ok {
+		r.drop(ctx, it, now, reason)
+		return nil
+	}
+
+	// 跑完整轮（提交隐藏 prompt；slot 按 Proactive 收窄工具面、抑制空/失败
+	// 输出并跳过命名）。
 	sid := it.SessionID
 	beforeView := len(r.load(ctx, key, sid))
 	beforeRaw := maxRowID(r.rawHistory(ctx, key, sid))
+	tz = r.tzFor(ctx, it)
 	prompt := buildTurnPrompt(it, now, tz)
 	if err := r.mgr.Submit(ctx, key, runner.TurnInput{
 		Prompt: prompt, Hidden: true, Proactive: true,
 	}); err != nil {
-		// 队列满/忙碌：直接丢弃记日志（等待期间人可能已经回来）。
+		// 忙碌/队列满：直接丢弃记日志（等待期间人可能已经回来）。
 		r.drop(ctx, it, now, ReasonChatBusy)
 		return nil
 	}
 	if err := r.waitTurn(ctx, key, sid, beforeView); err != nil {
-		if err := r.store.SetIntentState(ctx, it.ID, StateDone, now); err != nil {
-			slog.Warn("wake: mark done failed", "intent", it.ID, "err", err)
-		}
-		backoff := r.backoffOf(ctx, it)
-		r.log(ctx, LogEntry{
-			At: now, TenantID: it.TenantID, ChatID: it.ChatID, IntentID: it.ID,
-			Stage: StageTurn, Outcome: OutcomeSilent, Backoff: backoff,
-		})
-		slog.Warn("wake: full turn timed out, treated as silent", "intent", it.ID, "err", err)
-		return nil
+		// 超时/取消：撤销仍在跑的主动轮（只撤主动轮，不误伤用户轮），等它
+		// 落定（有界）后再按实际产出记账——超时前已经写出可见消息的情况
+		// 必须计 sent 配额与退避，不能记成 silent。
+		slog.Warn("wake: full turn did not finish in time, cancelling", "intent", it.ID, "err", err)
+		r.mgr.CancelProactive(key)
+		r.waitIdle(key, r.cfg.CancelWait)
 	}
 	var sent bool
 	var tokens int
@@ -417,6 +449,71 @@ func replySinceRaw(rows []agent.Message, afterID int64) (sent bool, tokens int) 
 		}
 	}
 	return sent, tokens
+}
+
+// waitIdle 等待槽位落定（取消生效、主动轮退出），最多 d；超时也返回，
+// 不阻塞收尾——被取消的主动轮在 agent 层不会再落任何可见消息。
+func (r *Runner) waitIdle(key runner.ChatKey, d time.Duration) {
+	if d <= 0 || r.mgr == nil {
+		return
+	}
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if !r.mgr.Active(context.Background(), key) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// gate 审计文本上限与消息重合判定窗口（字符）。
+const (
+	gateLogTextMaxRunes = 80
+	gateLogOverlapRunes = 4
+	gateLogRedacted     = "[redacted]"
+)
+
+// sanitizeGateLogText 清洗写进 wake_log 的 gate 模型输出（why/angle）：
+// 压成单行并截断到 gateLogTextMaxRunes；若与最近消息（用户/熊）存在
+// ≥gateLogOverlapRunes 字符的连续片段重合，整段替换为 "[redacted]"——
+// gate 输入含最近消息，模型可能把用户原话写进理由，日志不许出现消息正文。
+func sanitizeGateLogText(s string, msgs []agent.Message) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	s = clipRunes(s, gateLogTextMaxRunes)
+	if overlapsMessages(s, msgs, gateLogOverlapRunes) {
+		return gateLogRedacted
+	}
+	return s
+}
+
+// overlapsMessages 报告 text 与任一对话消息是否共享 n 个字符的连续片段。
+func overlapsMessages(text string, msgs []agent.Message, n int) bool {
+	tr := []rune(text)
+	if len(tr) < n {
+		return false
+	}
+	grams := make(map[string]bool)
+	for _, m := range msgs {
+		if m.Role != agent.RoleUser && m.Role != agent.RoleAssistant {
+			continue
+		}
+		mr := []rune(strings.TrimSpace(m.Content))
+		for i := 0; i+n <= len(mr); i++ {
+			grams[string(mr[i:i+n])] = true
+		}
+	}
+	if len(grams) == 0 {
+		return false
+	}
+	for i := 0; i+n <= len(tr); i++ {
+		if grams[string(tr[i:i+n])] {
+			return true
+		}
+	}
+	return false
 }
 
 // waitTurn 等这一轮跑完（槽位从忙转闲且历史增长/已有输出），超时返回错误。

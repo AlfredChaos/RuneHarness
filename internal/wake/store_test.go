@@ -103,6 +103,20 @@ func TestSweepQueuedExpired(t *testing.T) {
 	if got.State != StateDropped {
 		t.Fatalf("queued+expired intent should be dropped after sweep, got %s", got.State)
 	}
+	// 清理也写审计：wake_log 有一条 delivery/dropped/expired 记录
+	logs := sf.logs()
+	if len(logs) != 1 || logs[0].IntentID != expired.ID ||
+		logs[0].Stage != StageDelivery || logs[0].HardFilterReason != ReasonExpired ||
+		logs[0].Outcome != OutcomeDropped || logs[0].TenantID != "t1" || logs[0].ChatID != "c1" {
+		t.Fatalf("sweep log = %+v", logs)
+	}
+	// 再扫一遍不重复记日志
+	if err := sf.w.SweepQueuedExpired(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if again := sf.logs(); len(again) != 1 {
+		t.Fatalf("second sweep should not duplicate logs: %+v", again)
+	}
 }
 
 func TestSettingsPutAndDefaults(t *testing.T) {

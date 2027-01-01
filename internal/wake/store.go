@@ -300,11 +300,59 @@ func (s *Store) SetIntentState(ctx context.Context, id string, st State, now tim
 }
 
 // SweepQueuedExpired 把"认领后进程崩溃/事件丢失、且已过期"的 queued 意图
-// 直接标 dropped——过期即弃，不补发。pending 的过期意图由评估器逐条记录。
+// 直接标 dropped 并逐条写 wake_log（审计链完整）——过期即弃，不补发。
+// pending 的过期意图由评估器逐条记录。
 func (s *Store) SweepQueuedExpired(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
-		WHERE state = 'queued' AND expires_at <= ?`, now.UnixMilli(), now.UnixMilli())
-	return err
+	rows, err := s.db.QueryContext(ctx, `SELECT id, tenant_id, chat_id FROM wake_intents
+		WHERE state = 'queued' AND expires_at <= ?`, now.UnixMilli())
+	if err != nil {
+		return err
+	}
+	type expired struct{ id, tenant, chat string }
+	var victims []expired
+	for rows.Next() {
+		var v expired
+		if err := rows.Scan(&v.id, &v.tenant, &v.chat); err != nil {
+			rows.Close()
+			return err
+		}
+		victims = append(victims, v)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(victims) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	at := now.UnixMilli()
+	for _, v := range victims {
+		res, err := tx.ExecContext(ctx, `UPDATE wake_intents SET state = 'dropped', updated_at = ?
+			WHERE id = ? AND state = 'queued'`, at, v.id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			continue // 另一路径已改状态/已记日志：不重复记
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO wake_log
+			(at, tenant_id, chat_id, intent_id, source, stage, hard_filter_reason, outcome)
+			VALUES (?,?,?,?,?,?,?,?)`,
+			at, v.tenant, v.chat, v.id, "wake", StageDelivery, ReasonExpired, OutcomeDropped); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Settings 读 per-chat 设置；无记录返回零值（调用方用 Limits 默认值）。

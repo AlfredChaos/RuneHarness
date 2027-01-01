@@ -36,7 +36,13 @@ type slot struct {
 	pendingAsk *askReq            // 当前挂起的权限确认；nil = 无
 	cancel     context.CancelFunc // 当前轮的取消；nil = 空闲
 	curTurn    string             // 当前轮的 turnID；emit 从这里取归属
-	lastActive time.Time          // 最近一次轮次结束时刻；空闲压缩的静默锚点
+	// curProactive 标记当前在跑的轮次是否主动唤醒轮：CancelProactive 只在
+	// 此时取消，绝不误伤用户轮/cron 轮。
+	curProactive bool
+	// proactiveCancelPending 记录"主动轮已 Submit 认领 busy、但 runTurn 还没
+	// 设好 cancel 时收到撤销"：runTurn 会立刻取消自己，不留撤销窗口。
+	proactiveCancelPending bool
+	lastActive             time.Time // 最近一次轮次结束时刻；空闲压缩的静默锚点
 
 	// 空闲压缩（plan §1.5）：idleRunning 期间用户消息到达即取消，
 	// 与 Interrupt 同路径——压缩不是轮次，不占 busy/queue。
@@ -172,7 +178,13 @@ func (s *slot) runTurn(in TurnInput) {
 	}
 	s.cancel = cancel
 	s.curTurn = turnID
+	s.curProactive = in.Proactive
+	cancelNow := in.Proactive && s.proactiveCancelPending
+	s.proactiveCancelPending = false
 	s.mu.Unlock()
+	if cancelNow {
+		cancel()
+	}
 
 	started := time.Now()
 	s.emit(Event{Event: EvTurnStart, TurnID: turnID, TurnSeq: seq,
@@ -260,6 +272,8 @@ func (s *slot) finishTurn(turnID string, seq int, started time.Time, status stri
 	s.mu.Lock()
 	s.cancel = nil
 	s.curTurn = ""
+	s.curProactive = false
+	s.proactiveCancelPending = false
 	s.lastActive = time.Now()
 	s.mu.Unlock()
 
@@ -369,9 +383,20 @@ func (m *Manager) Submit(ctx context.Context, key ChatKey, in TurnInput) error {
 	if !s.busy {
 		// 空闲：认领 busy 并起链；不经 queue，无起跑竞态。
 		s.busy = true
+		s.curProactive = in.Proactive
+		s.proactiveCancelPending = false
 		s.mu.Unlock()
 		go s.runChain(in)
 		return nil
+	}
+	// 主动唤醒轮只在完全空闲时跑：忙时直接拒绝（不进队列），避免排在用户
+	// 轮之后延迟投递；调用方按 chat_busy 丢弃（宁可沉默）。proactive 不排队
+	// 也保证了 CancelProactive 只需取消当前轮，不必清理队列。
+	if in.Proactive {
+		err := &BusyError{TurnID: s.curTurn, TurnSeq: s.turnSeq,
+			Seq: s.ledger.Latest()}
+		s.mu.Unlock()
+		return err
 	}
 	s.mu.Unlock()
 	// 忙：queue cap=QueueDepth，满即拒（QueueDepth=0 时 unbuffered，
@@ -406,6 +431,33 @@ func (m *Manager) Interrupt(ctx context.Context, key ChatKey) error {
 	})})
 	cancel()
 	return nil
+}
+
+// CancelProactive 取消当前正在跑的主动唤醒轮。只在槽位当前轮确实是主动轮
+// 时取消（主动轮投递超时撤销用）——用户轮/cron 轮绝不会被误伤；空闲槽或
+// 当前跑的是别的轮次时返回 false。不广播 client_cancel 中断事件。
+func (m *Manager) CancelProactive(key ChatKey) bool {
+	m.mu.Lock()
+	s, ok := m.slots[key]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	proactive, cancel := s.curProactive, s.cancel
+	if !proactive {
+		s.mu.Unlock()
+		return false
+	}
+	if cancel == nil {
+		// runTurn 尚未建好 ctx：留下撤销标记，runTurn 一开始就自我取消。
+		s.proactiveCancelPending = true
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	cancel()
+	return true
 }
 
 // Answer 把客户端的权限应答路由到当前挂起的 ask；ask_id 不匹配时拒绝。

@@ -190,11 +190,15 @@ type scriptedReply struct {
 }
 
 type scriptedLLM struct {
-	mu        sync.Mutex
-	replies   []scriptedReply
-	calls     int
-	specNames [][]string
-	history   [][]agent.Message
+	mu         sync.Mutex
+	replies    []scriptedReply
+	calls      int
+	specNames  [][]string
+	specShapes [][]tools.Spec
+	history    [][]agent.Message
+	hook       func()        // 每次 Chat 开始时调用（锁外；模拟并发状态变化）
+	block      bool          // 阻塞到 ctx 取消再返回（模拟慢响应且尊重取消）
+	delay      time.Duration // 无视 ctx 的延迟（模拟无视取消的慢响应）
 }
 
 func (s *scriptedLLM) push(resp agent.Response, err error) {
@@ -203,22 +207,60 @@ func (s *scriptedLLM) push(resp agent.Response, err error) {
 	s.replies = append(s.replies, scriptedReply{resp: resp, err: err})
 }
 
-func (s *scriptedLLM) Chat(_ context.Context, history []agent.Message, specs []tools.Spec, _ func(agent.Partial)) (agent.Response, error) {
+func (s *scriptedLLM) setHook(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.hook = fn
+}
+
+func (s *scriptedLLM) setBlock(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.block = v
+}
+
+func (s *scriptedLLM) setDelay(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delay = d
+}
+
+func (s *scriptedLLM) Chat(ctx context.Context, history []agent.Message, specs []tools.Spec, _ func(agent.Partial)) (agent.Response, error) {
+	s.mu.Lock()
 	s.calls++
 	names := make([]string, len(specs))
 	for i, sp := range specs {
 		names[i] = sp.Name
 	}
 	s.specNames = append(s.specNames, names)
+	s.specShapes = append(s.specShapes, cloneSpecs(specs))
 	s.history = append(s.history, slices.Clone(history))
+	hook, block, delay := s.hook, s.block, s.delay
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if block {
+		<-ctx.Done()
+		return agent.Response{}, ctx.Err()
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(s.replies) == 0 {
 		return agent.Response{}, errors.New("scripted llm: no more replies")
 	}
 	r := s.replies[0]
 	s.replies = s.replies[1:]
 	return r.resp, r.err
+}
+
+func cloneSpecs(in []tools.Spec) []tools.Spec {
+	out := make([]tools.Spec, len(in))
+	copy(out, in)
+	return out
 }
 
 func (s *scriptedLLM) callCount() int {
@@ -243,6 +285,31 @@ func (s *scriptedLLM) historyAt(i int) []agent.Message {
 		return nil
 	}
 	return slices.Clone(s.history[i])
+}
+
+func (s *scriptedLLM) specsFullAt(i int) []tools.Spec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i >= len(s.specShapes) {
+		return nil
+	}
+	return cloneSpecs(s.specShapes[i])
+}
+
+// memoryOpEnum 从 tools.Spec 里取出 op 参数的 enum（断言 schema 只读用）。
+func memoryOpEnum(t *testing.T, specs []tools.Spec, name string) []string {
+	t.Helper()
+	for _, sp := range specs {
+		if sp.Name != name {
+			continue
+		}
+		props, _ := sp.Parameters["properties"].(map[string]any)
+		op, _ := props["op"].(map[string]any)
+		raw, _ := op["enum"].([]string)
+		return slices.Clone(raw)
+	}
+	t.Fatalf("tool %q not in specs", name)
+	return nil
 }
 
 func replyText(content string, usage *agent.Usage) agent.Response {
@@ -298,14 +365,15 @@ func (s *spyTool) callsRaw() []json.RawMessage {
 
 type runnerFixture struct {
 	*storeFixture
-	harnessLLM *scriptedLLM
-	gateLLM    *scriptedLLM
-	spies      map[string]*spyTool
-	mgr        *runner.Manager
-	run        *Runner
-	baseRaw    int
-	runs       atomic.Int32
-	named      atomic.Int32
+	harnessLLM    *scriptedLLM
+	gateLLM       *scriptedLLM
+	spies         map[string]*spyTool
+	mgr           *runner.Manager
+	run           *Runner
+	baseRaw       int
+	runs          atomic.Int32
+	proactiveRuns atomic.Int32
+	named         atomic.Int32
 }
 
 func newRunnerFixture(t *testing.T) *runnerFixture {
@@ -335,6 +403,9 @@ func newRunnerFixture(t *testing.T) *runnerFixture {
 			a.Requests = rf.sess
 			return func(ctx context.Context, hist []agent.Message) ([]agent.Message, error) {
 				rf.runs.Add(1)
+				if agent.IsProactiveTurn(ctx) {
+					rf.proactiveRuns.Add(1)
+				}
 				return a.Run(ctx, hist)
 			}, nil
 		},

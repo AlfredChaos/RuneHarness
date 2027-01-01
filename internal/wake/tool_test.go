@@ -98,6 +98,33 @@ func TestWakeNoteDefaultsAndClamps(t *testing.T) {
 	}
 }
 
+// 本地时间解释跟随 chat_settings.TZ（per-chat 时区覆盖全局默认）：用户说
+// "18:00" 时按该 chat 时区落库，而不是全局 Asia/Shanghai。
+func TestWakeNoteUsesChatTimezone(t *testing.T) {
+	loc := testLocation(t)
+	now := time.Date(2027, 3, 1, 15, 0, 0, 0, loc) // 07:00 UTC
+	sf := newStoreFixture(t, now)
+	sf.addUserMessage("晚点提醒我", agent.KindMessage)
+	ctx := context.Background()
+	if err := sf.w.PutSettings(ctx, testTenant, testChat, Settings{TZ: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	tool := NoteTool{S: sf.w, Limits: DefaultLimits(), Now: func() time.Time { return now }}
+	if _, err := tool.Run(sf.wakeCtx(), toolArgs(t, map[string]any{
+		"reason": "晚点聊", "not_before": "2027-03-01 18:00", "expires_at": "2027-03-01 19:00",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	due, err := sf.w.DueIntents(ctx, time.Date(2027, 3, 1, 18, 30, 0, 0, time.UTC))
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due = %+v, %v", due, err)
+	}
+	if !due[0].NotBefore.Equal(time.Date(2027, 3, 1, 18, 0, 0, 0, time.UTC)) ||
+		!due[0].ExpiresAt.Equal(time.Date(2027, 3, 1, 19, 0, 0, 0, time.UTC)) {
+		t.Fatalf("window = %s .. %s, want 18:00-19:00 UTC", due[0].NotBefore, due[0].ExpiresAt)
+	}
+}
+
 func TestWakeNoteValidation(t *testing.T) {
 	loc := testLocation(t)
 	now := time.Date(2027, 3, 1, 15, 0, 0, 0, loc)
