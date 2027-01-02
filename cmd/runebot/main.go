@@ -37,6 +37,7 @@ import (
 	"runeharness/internal/naming"
 	"runeharness/internal/permission"
 	"runeharness/internal/prompt"
+	"runeharness/internal/push"
 	"runeharness/internal/runner"
 	"runeharness/internal/scope"
 	"runeharness/internal/session/sqlite"
@@ -249,6 +250,7 @@ func main() {
 		"tools", toolNames(registry),
 		"auto_compact", cfg.AutoCompact,
 		"proactive", cfg.Proactive,
+		"push", cfg.Push,
 	)
 
 	// AI 命名（ALF-130）：成功轮次结束后异步生成 ≤12 字标题写回 sessions.title。
@@ -512,11 +514,19 @@ func main() {
 		namer.NameChat(key.TenantID, key.Channel, key.ChatID, sid)
 	}
 
+	// 系统推送（#44）：仅 cron/主动唤醒轮的回复触发（slot 侧保证）；RUNE_PUSH
+	// 默认关，Sender 内部再卡一道开关，token 为空不发，失败只 slog。
+	pushSender := push.New(push.Config{Enabled: cfg.Push, Store: store})
+	mgr.OnPushReply = func(key runner.ChatKey, content string) {
+		pushSender.Notify(context.Background(), key.TenantID, key.ChatID, content)
+	}
+
 	srv := gateway.NewServer(mgr, auth, store, "bear")
 	srv.Mem = mem // nil 时 /v1/memory* 自然 503
 	srv.Namer = namer
 	srv.Purger = store
 	srv.Notifier = store
+	srv.Push = store
 	if cronStore != nil {
 		// 按请求租户过滤的任务清单；workspace 口径与调度器点火一致。
 		srv.Schedules = func(tenant string) []cron.Task {

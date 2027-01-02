@@ -108,6 +108,12 @@ type Notifier interface {
 	AckNotifications(ctx context.Context, tenant string, ids []int64) (int64, error)
 }
 
+// PushDevices 是设备推送 token 的注册面（*sqlite.Store 满足，#44）。
+type PushDevices interface {
+	UpsertPushDevice(ctx context.Context, tenant, platform, token string) error
+	DeletePushDevice(ctx context.Context, tenant, token string) error
+}
+
 // Server 是网关 HTTP 面：/ws（WS 轨）与 /v1/*（HTTP/SSE 轨）。
 type Server struct {
 	Mgr     *runner.Manager
@@ -116,9 +122,10 @@ type Server struct {
 	Channel string // 本轨道渠道名（"bear"/"http"），落到 ChatKey 与 channel 列
 	// Mem 是记忆查看出口；nil 时 /v1/memory* 一律 503。
 	Mem *memory.Memory
-	// Purger/Notifier/Schedules/Namer 是可选能力面；nil 时对应端点 501。
+	// Purger/Notifier/Push/Schedules/Namer 是可选能力面；nil 时对应端点 501。
 	Purger    Purger
 	Notifier  Notifier
+	Push      PushDevices
 	Schedules func(tenant string) []cron.Task
 	Namer     *naming.Namer
 
@@ -150,6 +157,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/schedules", s.handleSchedules)
 	s.mux.HandleFunc("GET /v1/notifications", s.handleNotifications)
 	s.mux.HandleFunc("POST /v1/notifications/ack", s.handleAckNotifications)
+	s.mux.HandleFunc("POST /v1/push/device", s.handlePushRegister)
+	s.mux.HandleFunc("DELETE /v1/push/device", s.handlePushUnregister)
 	s.mux.HandleFunc("GET /v1/memory", s.handleMemoryIndex)
 	s.mux.HandleFunc("GET /v1/memory/{space}", s.handleMemoryList)
 	s.mux.HandleFunc("POST /v1/memory/dream", s.handleMemoryDream)

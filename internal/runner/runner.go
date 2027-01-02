@@ -388,6 +388,12 @@ type Manager struct {
 	// 由装配方保证其自身超时与容错（AI 命名等后台任务挂这里）。
 	OnTurnComplete func(key ChatKey, sessionID string)
 
+	// OnPushReply 在非用户发起的轮次（cron 定时任务或主动唤醒）产出可见
+	// assistant 回复并落库后异步回调，入参是槽位 key 与回复正文。#44 的
+	// Expo Push 挂这里；普通用户轮不触发。回调自带 goroutine，装配方负责
+	// 超时与容错（推送失败只记日志）。nil 可。
+	OnPushReply func(key ChatKey, content string)
+
 	mu    sync.Mutex
 	slots map[ChatKey]*slot
 }
