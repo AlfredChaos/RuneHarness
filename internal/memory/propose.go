@@ -197,7 +197,7 @@ func (m *Memory) adjudicate(ctx context.Context, p Op, confirm bool) (Verdict, e
 	}
 	confirmed := confirm
 
-	// L0 规则（story-rules）改动必须经用户明确确认；未确认只排队并问一句。
+	// L0 规则改动必须经用户明确确认；未确认只排队并问一句。
 	if m.isL0(p.Name) && !confirmed {
 		return m.ask(ctx, p, p.Name, targetKindRule, "L0 rule needs explicit user confirmation",
 			fmt.Sprintf("修改规则《%s》需要你确认，确认吗？", p.Name)), nil

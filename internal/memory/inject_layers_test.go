@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-// 真实生产 SOUL 里的引用写法（/data/SOUL.md）。
+// 生产 SOUL 曾用的引用写法（story-rules 已迁到 story 技能，#43）。
+// 保留用于覆盖 SOUL 引用校验的告警路径。
 const testSoul = "# 人设\n讲故事的详细规则以记忆里的 story-rules 为准。核心：只写她指定的角色。"
 
 type seedEntry struct {
@@ -24,11 +25,25 @@ func bodyTag(tag string, size int) string {
 	return tag + "\n" + strings.Repeat("x", size-len(tag)-1)
 }
 
+// newCompanionMem 用生产 companion 画像建测试记忆；生产 L0 已清空
+// （#43 故事规则迁至 story 技能），L0 必达语义用 companionWithL0 覆盖。
 func newCompanionMem(t *testing.T, soul string) (*Memory, context.Context) {
+	t.Helper()
+	return newCompanionMemProfile(t, soul, Lookup("companion"))
+}
+
+// companionWithL0 返回测试局部 L0 名单的 companion 画像。
+func companionWithL0(names ...string) Profile {
+	p := Lookup("companion")
+	p.Inject.L0 = append([]string(nil), names...)
+	return p
+}
+
+func newCompanionMemProfile(t *testing.T, soul string, prof Profile) (*Memory, context.Context) {
 	t.Helper()
 	m, err := New(nil, nil, Config{
 		DBPath:  ":memory:",
-		Profile: Lookup("companion"),
+		Profile: prof,
 		Soul:    soul,
 	})
 	if err != nil {
@@ -85,7 +100,7 @@ func bodyOf(block, name string) string {
 // 验收①：story-rules（L0）与 ray-profile（L1 画像主条）一定在 system，
 // 且排在 10 条更新更晚的低优先级条目之前占位；超预算条目记 dropped 并进 L2 索引。
 func TestLayeredInjectCompanionAlwaysIncludesRulesAndProfile(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	entries := []seedEntry{
 		// 最新 10 条：低优先级、体量大，旧实现按 updated_at 倒序会把它们先塞满预算。
 		{"reply-style", "expression", "回复偏好", bodyTag("STYLE", 3041), 9009},
@@ -184,7 +199,7 @@ func TestLayeredInjectCompanionAlwaysIncludesRulesAndProfile(t *testing.T) {
 // 验收②：排在 8 条以上低优先级条目之后的高优先级条目仍能注入
 // （旧 break 行为在第 8 条放不下时连旧规则一起丢掉）。
 func TestHighPriorityInjectedAfterEightLowerPriority(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	var entries []seedEntry
 	// 10 条更新的 bond（AlwaysInject）条目，把旧预算塞满。
 	for i := 0; i < 10; i++ {
@@ -217,7 +232,7 @@ func TestHighPriorityInjectedAfterEightLowerPriority(t *testing.T) {
 
 // 验收③：放不下跳过继续（continue，不是 break）并记 dropped；画像主条超长截断。
 func TestDroppedContinueNotBreak(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seedEntries(t, m, ctx, []seedEntry{
 		// 画像主条超 2,048 B：截断但常驻。
 		{"ray-profile", "persona", "Ray 的基本盘", bodyTag("RAY-PROFILE", 3000), 1000},
@@ -263,7 +278,7 @@ func TestDroppedContinueNotBreak(t *testing.T) {
 // 都告警并记 MissingL0，不静默丢。
 func TestSoulRefsValidation(t *testing.T) {
 	soul := "讲故事细则以 story-rules 为准；日常回复方式见 reply-style。"
-	m, ctx := newCompanionMem(t, soul)
+	m, ctx := newCompanionMemProfile(t, soul, companionWithL0("story-rules"))
 	seedEntries(t, m, ctx, []seedEntry{
 		{"story-rules", "expression", "讲故事硬规则", bodyTag("STORY", 100), 1000},
 		{"reply-style", "expression", "回复偏好", bodyTag("STYLE", 100), 2000},
@@ -280,7 +295,7 @@ func TestSoulRefsValidation(t *testing.T) {
 	}
 
 	// L0 声明了 story-rules，但空间里没有它（被删/还没写）：告警，不崩。
-	empty, ctx2 := newCompanionMem(t, testSoul)
+	empty, ctx2 := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seedEntries(t, empty, ctx2, []seedEntry{
 		{"reply-style", "expression", "回复偏好", bodyTag("STYLE", 100), 2000},
 	})
@@ -292,15 +307,12 @@ func TestSoulRefsValidation(t *testing.T) {
 		t.Fatalf("missing L0 rule must be reported in MissingL0, got %v", r2.MissingL0)
 	}
 
-	// 画像没把 SOUL 引用的名字放进 L0 → 校验必须报出来。
-	prof := Lookup("companion")
-	prof.Inject.L0 = nil
-	m3, err := New(nil, nil, Config{DBPath: ":memory:", Profile: prof, Soul: testSoul})
-	if err != nil {
-		t.Fatal(err)
+	// 生产 companion 的 L0 已清空（#43）：SOUL 还引用 story-rules 时，
+	// 校验必须报出来，不能靠生产 L0 名单兜底。
+	if l0 := Lookup("companion").Inject.L0; len(l0) != 0 {
+		t.Fatalf("companion L0 = %v, want empty (story-rules moved to skill)", l0)
 	}
-	defer m3.Close()
-	ctx3 := ctxSub("t1", "app", "s1")
+	m3, ctx3 := newCompanionMem(t, testSoul)
 	seedEntries(t, m3, ctx3, []seedEntry{
 		{"story-rules", "expression", "讲故事硬规则", bodyTag("STORY", 100), 1000},
 	})
@@ -315,7 +327,7 @@ func TestSoulRefsValidation(t *testing.T) {
 
 // Render 带出版本号且 L0/L1/L2 账目自洽；InjectOnce 沿用同一渲染。
 func TestRenderLayersVersioned(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seedEntries(t, m, ctx, []seedEntry{
 		{"story-rules", "expression", "讲故事硬规则", bodyTag("STORY", 4000), 1000},
 		{"ray-profile", "persona", "Ray 的基本盘", bodyTag("PROFILE", 900), 2000},

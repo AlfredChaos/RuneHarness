@@ -153,8 +153,8 @@ var builtin = map[string]Profile{
 			MaxL0Bytes: 8192, MaxPinnedBytes: 11264, MaxIndexBytes: 8192,
 			ProfileMaxBytes: 2048,
 			ProfileNames:    []string{"profile", "ray-profile"},
-			// SOUL 显式委托的讲故事细则：丢了行为立刻反转，必达。
-			L0: []string{"story-rules"},
+			// L0 留空：讲故事细则已迁至 story 技能（#43），不再走必达记忆。
+			// 机制保留，需要时按名字列入即可。
 			// L1 具名常驻：画像主条之后先占 voice-ticks 与硬边界，按序排。
 			Pinned: []PinnedEntry{
 				{Name: "voice-ticks", MaxBytes: 1280},

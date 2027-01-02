@@ -8,6 +8,7 @@ import (
 
 	"runeharness/internal/cron"
 	"runeharness/internal/memory"
+	"runeharness/internal/skill"
 	"runeharness/internal/tools"
 )
 
@@ -58,7 +59,7 @@ func toolSpecNames(ts []tools.Tool) []string {
 // bot 工具面只保留 memory（只读）/ cron 三件套 / get_current_time；
 // run_command 等运维工具不得出现（issue #14）。
 func TestBotToolFaceNarrowed(t *testing.T) {
-	if got := toolSpecNames(botTools(nil, nil)); !slices.Equal(got, []string{"get_current_time"}) {
+	if got := toolSpecNames(botTools(nil, nil, nil)); !slices.Equal(got, []string{"get_current_time"}) {
 		t.Fatalf("bare bot tools = %v, want [get_current_time]", got)
 	}
 
@@ -70,7 +71,7 @@ func TestBotToolFaceNarrowed(t *testing.T) {
 	}
 	defer mem.Close()
 	cstore := cron.Open(filepath.Join(t.TempDir(), "cron_tasks.json"))
-	got := toolSpecNames(botTools(mem, cstore))
+	got := toolSpecNames(botTools(mem, cstore, nil))
 	want := []string{"get_current_time", "cron_create", "cron_list", "cron_delete", "memory"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("bot tools = %v, want %v", got, want)
@@ -82,5 +83,21 @@ func TestBotToolFaceNarrowed(t *testing.T) {
 		if slices.Contains(got, forbidden) {
 			t.Fatalf("bot tool face must not expose %q: %v", forbidden, got)
 		}
+	}
+}
+
+// 技能目录非空时 botTools 注册 skill；为空时保持旧工具面不变。
+func TestBotToolsRegistersSkillOnlyWhenAvailable(t *testing.T) {
+	if got := toolSpecNames(botTools(nil, nil, []skill.Meta{})); !slices.Equal(got, []string{"get_current_time"}) {
+		t.Fatalf("empty skills must not register skill: %v", got)
+	}
+	skills := []skill.Meta{{
+		Name: "story", Description: "写睡前故事",
+		Path: filepath.Join(t.TempDir(), "story", "SKILL.md"),
+	}}
+	got := toolSpecNames(botTools(nil, nil, skills))
+	want := []string{"get_current_time", skill.ToolName}
+	if !slices.Equal(got, want) {
+		t.Fatalf("bot tools with skills = %v, want %v", got, want)
 	}
 }

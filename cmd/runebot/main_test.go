@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,25 @@ import (
 	"runeharness/internal/agent"
 	"runeharness/internal/config"
 )
+
+// 技能目录解析优先级：RUNE_SKILLS > RUNE_SOUL 同目录 skills/ > $HOME/skills。
+func TestSkillsDirPrecedence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("RUNE_SKILLS", "/custom/skills")
+	t.Setenv("RUNE_SOUL", "/data/SOUL.md")
+	if got := skillsDir(); got != filepath.Join("/custom", "skills") {
+		t.Fatalf("skillsDir with RUNE_SKILLS = %q", got)
+	}
+	t.Setenv("RUNE_SKILLS", "")
+	if got := skillsDir(); got != filepath.Join("/data", "skills") {
+		t.Fatalf("skillsDir with RUNE_SOUL = %q, want /data/skills", got)
+	}
+	t.Setenv("RUNE_SOUL", "")
+	if got := skillsDir(); got != filepath.Join(home, "skills") {
+		t.Fatalf("skillsDir fallback = %q, want $HOME/skills", got)
+	}
+}
 
 func withRuntimeNow(t *testing.T, now time.Time) {
 	t.Helper()

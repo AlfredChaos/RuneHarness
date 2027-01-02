@@ -125,7 +125,8 @@ func Build(e Env) string {
 // BuildBot 是网关机器人（runebot/headless）的 system prompt 组装：人设就是
 // 身份本身，不再背 coding-agent 的 Identity 段。工具名直接按注册表列一行——
 // bot 也给 runtime 工具（mem/cron/bg 等）留入口，但说明精简到一行列表，
-// 不塞 coding 工程准则。工作区/技能段对 bot 无语义，不注入。
+// 不塞 coding 工程准则。技能段注入 BotCatalog 文本（模型用 skill 工具
+// 加载正文）；工作区段对 bot 无语义，不注入。
 func BuildBot(e Env) string {
 	var b strings.Builder
 	if e.Soul != "" {
@@ -140,6 +141,10 @@ func BuildBot(e Env) string {
 		for _, s := range e.Tools {
 			fmt.Fprintf(&b, "\n- %s: %s", s.Name, s.Description)
 		}
+	}
+	if e.Skills != "" {
+		b.WriteString("\n\n## 技能\n")
+		b.WriteString(e.Skills)
 	}
 	if e.MemoryGuide != "" || e.MemoryBody != "" {
 		b.WriteString("\n\n## 记忆\n")
