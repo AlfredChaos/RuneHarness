@@ -23,6 +23,27 @@ func TestProactiveFlagDefaultOff(t *testing.T) {
 	}
 }
 
+// RUNE_PUSH 默认关闭（配好设备 token 再开），显式开启才为 true。
+func TestPushFlagDefaultOff(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_MODEL", "gpt-4o-mini")
+	t.Setenv("RUNE_PUSH", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Push {
+		t.Fatal("RUNE_PUSH must default to off")
+	}
+	for _, v := range []string{"1", "true", "on", "yes"} {
+		t.Setenv("RUNE_PUSH", v)
+		cfg, err := Load()
+		if err != nil || !cfg.Push {
+			t.Fatalf("RUNE_PUSH=%s: push=%v err=%v", v, cfg.Push, err)
+		}
+	}
+}
+
 // 工作窗口解析：显式覆盖 > 模型表前缀（最长匹配优先）> 200K 回落。
 func TestContextWindowResolution(t *testing.T) {
 	cases := []struct {

@@ -272,6 +272,7 @@ func (s *slot) runTurn(in TurnInput) {
 	}
 	cancel()
 	s.finishTurn(turnID, seq, started, status, err, in.Proactive)
+	s.maybePushReply(next, len(baseHistory), in, proactiveOK, err)
 	if in.Proactive {
 		// 只有成功产出可见正文的主动轮才把缓冲的事件送达订阅者；失败/空
 		// 输出/取消/畸形响应整段丢弃（turn_end 也不会广播，客户端无 toast）。
@@ -310,6 +311,45 @@ func proactiveTurnTokens(next []agent.Message, start int) int {
 		}
 	}
 	return tokens
+}
+
+// maybePushReply 在 cron（Hidden 非 Proactive）或主动唤醒（Proactive）轮
+// 成功产出可见 assistant 正文并落库后，异步触发 OnPushReply；普通用户轮
+// 与失败/空输出轮不触发。回调 goroutine 自带超时与容错，不阻塞事件流。
+func (s *slot) maybePushReply(next []agent.Message, start int, in TurnInput, proactiveOK bool, err error) {
+	fn := s.manager.OnPushReply
+	if fn == nil {
+		return
+	}
+	if in.Proactive {
+		if !proactiveOK {
+			return
+		}
+	} else if !in.Hidden || err != nil {
+		return
+	}
+	reply := lastVisibleAssistantSince(next, start)
+	if reply == "" {
+		return
+	}
+	key := s.key
+	go fn(key, reply)
+}
+
+// lastVisibleAssistantSince 返回 next 自 start 之后最后一条有正文的可见
+// assistant 消息（主动轮只留最终一条；cron 轮有工具步时取最终回答）。
+func lastVisibleAssistantSince(next []agent.Message, start int) string {
+	if start < 0 {
+		start = 0
+	}
+	for i := len(next) - 1; i >= start; i-- {
+		m := next[i]
+		if m.Role == agent.RoleAssistant && m.Kind == agent.KindMessage &&
+			strings.TrimSpace(m.Content) != "" {
+			return m.Content
+		}
+	}
+	return ""
 }
 
 // hasVisibleAssistantSince 报告 next 自 start 之后是否追加了可见 assistant

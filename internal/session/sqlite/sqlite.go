@@ -22,7 +22,7 @@ import (
 )
 
 // schemaVersion 是当前 schema 版本；结构演进时在 migrate 追加分支并 +1。
-const schemaVersion = 6
+const schemaVersion = 7
 
 // maxForkDepth 限制 fork 链与祖先 blob 查找的层数，防止脏数据成环。
 const maxForkDepth = 8
@@ -247,6 +247,35 @@ func (s *Store) migrate() error {
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_compact_failures_session
 				ON compact_failures(session_id)`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if v < 7 {
+		// v7：设备推送 token（#44）。App 注册 Expo Push Token，cron/主动唤醒
+		// 产出回复后按租户查 token 发推送；tenant+token 唯一，重复注册幂等。
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for _, q := range []string{
+			`CREATE TABLE IF NOT EXISTS push_devices (
+				tenant_id  TEXT NOT NULL,
+				platform   TEXT NOT NULL DEFAULT 'android',
+				token      TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				last_seen  INTEGER NOT NULL,
+				PRIMARY KEY (tenant_id, token)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_push_devices_tenant
+				ON push_devices(tenant_id)`,
 		} {
 			if _, err := tx.Exec(q); err != nil {
 				return err

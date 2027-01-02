@@ -57,6 +57,9 @@ type Config struct {
 	// Proactive 是主动唤醒总开关（RUNE_PROACTIVE，默认关）。关闭时行为与
 	// 没有主动唤醒能力完全一致：不建表、不注册 wake_note、不挂调度钩子。
 	Proactive bool
+	// Push 是系统推送总开关（RUNE_PUSH，默认关）。打开后 cron/主动唤醒
+	// 回复落库时向已注册设备发 Expo Push；配好设备 token 再开。
+	Push bool
 	// 以下四项是发给兼容端点的采样参数；零值=不下发（端点默认接管）。
 	ReasoningEffort     string  // RUNE_REASONING_EFFORT：low/medium/high/max 等
 	ThinkingType        string  // RUNE_THINKING：MiniMax thinking.type（"adaptive"/"disabled"），空串不下发
@@ -197,6 +200,7 @@ func Load() (Config, error) {
 		MemoryModel:   os.Getenv("RUNE_MEMORY_MODEL"),
 		Cron:          os.Getenv("RUNE_CRON") == "" || envTrue("RUNE_CRON"),
 		Proactive:     envTrue("RUNE_PROACTIVE"),
+		Push:          envTrue("RUNE_PUSH"),
 	}
 	var err error
 	if cfg.ContextTokens, err = contextWindow(os.Getenv("RUNE_CONTEXT_TOKENS"), cfg.Model); err != nil {
