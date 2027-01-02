@@ -124,8 +124,11 @@ func main() {
 
 	env := prompt.Env{Workspace: wd, Platform: runtime.GOOS + "/" + runtime.GOARCH}
 	env.Soul = prompt.LoadSoul(os.Getenv("RUNE_SOUL"))
-	if home, err := os.UserHomeDir(); err == nil {
-		env.Skills = skill.Catalog(skill.Scan(filepath.Join(home, ".agents", "skills")))
+	// 技能：#43 起 runebot 走 bot 目录（skill 工具按名加载正文）。
+	// 扫描为空时与旧行为一致——不注入技能段、不注册 skill 工具。
+	skills := skill.Scan(skillsDir())
+	if len(skills) > 0 {
+		env.Skills = skill.BotCatalog(skills)
 	}
 
 	// 主动唤醒（#28）默认关闭；打开后在同一 sessions.db 建 wake 表，并经
@@ -214,7 +217,7 @@ func main() {
 	// 主动唤醒打开且 cron 调度可用时额外注册 wake_note：默认关闭不注册；
 	// RUNE_PROACTIVE=1 但 RUNE_CRON=0 时没有评估器，意图永远不会被评估，
 	// 也不注册（与 wakeRun 创建条件一致）。
-	botToolSet := botTools(mem, cronStore)
+	botToolSet := botTools(mem, cronStore, skills)
 	if wakeStore != nil && cronSched != nil {
 		botToolSet = append(botToolSet, wake.NoteTool{S: wakeStore, Limits: wakeLimits})
 	}
@@ -242,6 +245,7 @@ func main() {
 		"memory_model", envOr("MEMORY_MODEL", cfg.Model),
 		"memory_db", envOr("MEMORY_DB", "~/.rune/memory.db"),
 		"soul", soulInfo(),
+		"skills", len(skills),
 		"tools", toolNames(registry),
 		"auto_compact", cfg.AutoCompact,
 		"proactive", cfg.Proactive,
@@ -549,6 +553,9 @@ func main() {
 func proactiveEnv(env prompt.Env, readOnlyGuide string) prompt.Env {
 	out := env
 	out.Tools = agent.ProactiveSpecs(env.Tools)
+	// 主动轮没有 skill 工具（不在 ProactiveSpecs 白名单）：清空技能段，
+	// 不提示模型去调不可用的工具。
+	out.Skills = ""
 	if readOnlyGuide != "" {
 		out.MemoryGuide = readOnlyGuide
 	}
@@ -556,9 +563,9 @@ func proactiveEnv(env prompt.Env, readOnlyGuide string) prompt.Env {
 }
 
 // botTools 是 bot 暴露给模型的完整工具面：get_current_time、cron 三件套
-// （store 非 nil 时）与 memory（ChatTool：只读 op + propose + forget）。
-// CLI/TUI 的工具面不在此列。
-func botTools(mem *memory.Memory, cronStore *cron.Store) []tools.Tool {
+// （store 非 nil 时）、memory（ChatTool：只读 op + propose + forget）与
+// skill（技能目录非空时，加载技能正文）。CLI/TUI 的工具面不在此列。
+func botTools(mem *memory.Memory, cronStore *cron.Store, skills []skill.Meta) []tools.Tool {
 	out := []tools.Tool{tools.CurrentTime{}}
 	if cronStore != nil {
 		out = append(out,
@@ -567,7 +574,25 @@ func botTools(mem *memory.Memory, cronStore *cron.Store) []tools.Tool {
 	if t := memoryTool(mem); t != nil {
 		out = append(out, t)
 	}
+	if len(skills) > 0 {
+		out = append(out, skill.Tool{Skills: skills})
+	}
 	return out
+}
+
+// skillsDir 解析技能目录：RUNE_SKILLS 优先；未设则 RUNE_SOUL 同级的
+// skills/（生产 /data/SOUL.md → /data/skills）；再退 $HOME/skills。
+func skillsDir() string {
+	if d := os.Getenv("RUNE_SKILLS"); d != "" {
+		return d
+	}
+	if soul := os.Getenv("RUNE_SOUL"); soul != "" {
+		return filepath.Join(filepath.Dir(soul), "skills")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "skills")
+	}
+	return ""
 }
 
 // memoryTool 返回 bot 注册的记忆工具（ChatTool）：read/list/about/history +

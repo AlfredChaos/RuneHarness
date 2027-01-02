@@ -320,7 +320,7 @@ func TestProposeConflictAsksThenConfirms(t *testing.T) {
 }
 
 func TestProposeL0RequiresExplicitConfirmation(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	tool := m.ChatTool()
 	if err := m.store.ApplyOps(ctx, []Op{{
 		Kind: "upsert", Name: "story-rules", Type: "expression",
@@ -352,7 +352,7 @@ func TestProposeL0RequiresExplicitConfirmation(t *testing.T) {
 }
 
 func TestProposeL0ConfirmWithoutPendingRejected(t *testing.T) {
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	if err := m.store.ApplyOps(ctx, []Op{{
 		Kind: "upsert", Name: "story-rules", Type: "expression",
 		Descr: "讲故事规则", Body: "旧规则",
@@ -476,7 +476,7 @@ func TestForgetL0RequiresConfirmation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m, ctx := newCompanionMem(t, testSoul)
+	m, ctx := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seed(m, ctx)
 	tool := m.ChatTool()
 	// 未确认：只排队并问一句，不失效。
@@ -507,7 +507,7 @@ func TestForgetL0RequiresConfirmation(t *testing.T) {
 	}
 
 	// 无 pending 的 confirm=true 被拒。
-	m2, ctx2 := newCompanionMem(t, testSoul)
+	m2, ctx2 := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seed(m2, ctx2)
 	out = runPropose(t, m2.ChatTool(), ctx2,
 		`{"op":"forget","name":"story-rules","confirm":true}`)
@@ -519,7 +519,7 @@ func TestForgetL0RequiresConfirmation(t *testing.T) {
 	}
 
 	// propose 的排队确认不能给 forget 放行（kind 不匹配）。
-	m3, ctx3 := newCompanionMem(t, testSoul)
+	m3, ctx3 := newCompanionMemProfile(t, testSoul, companionWithL0("story-rules"))
 	seed(m3, ctx3)
 	runPropose(t, m3.ChatTool(), ctx3,
 		`{"op":"propose","name":"story-rules","type":"expression","description":"讲故事规则",`+

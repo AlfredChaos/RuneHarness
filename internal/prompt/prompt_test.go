@@ -48,6 +48,35 @@ func TestBuildCarriesTimeRule(t *testing.T) {
 	}
 }
 
+// bot prompt：技能段在 ## 工具 之后、## 记忆 之前（e.Skills 非空时）。
+func TestBuildBotSkillsSectionBetweenToolsAndMemory(t *testing.T) {
+	out := BuildBot(Env{
+		Soul:        "大大熊人格",
+		Tools:       []tools.Spec{{Name: "skill", Description: "加载技能"}},
+		Skills:      "任务与下列某项技能匹配时，必须先用 skill 工具读取其完整说明：\n- story: 写睡前故事",
+		MemoryGuide: "记忆由系统整理。",
+	})
+	order := []string{"## 工具", "- skill:", "## 技能", "- story: 写睡前故事", "## 记忆"}
+	pos := -1
+	for _, want := range order {
+		i := strings.Index(out, want)
+		if i < 0 {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+		if i < pos {
+			t.Fatalf("%q out of order in:\n%s", want, out)
+		}
+		pos = i
+	}
+}
+
+func TestBuildBotOmitsEmptySkills(t *testing.T) {
+	out := BuildBot(Env{Soul: "人设", Tools: []tools.Spec{{Name: "get_current_time"}}})
+	if strings.Contains(out, "## 技能") {
+		t.Fatalf("empty skills should omit section:\n%s", out)
+	}
+}
+
 // bot prompt：人设即身份（不背 Identity 段），MemoryBody 进入 ## 记忆 段。
 func TestBuildBotCarriesMemoryBody(t *testing.T) {
 	out := BuildBot(Env{

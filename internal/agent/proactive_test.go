@@ -29,6 +29,49 @@ func (s *seqLLM) Chat(_ context.Context, _ []Message, _ []tools.Spec, _ func(Par
 	return r, nil
 }
 
+// 主动轮工具面：get_current_time 原样、memory 收窄为只读；skill 等其它
+// 工具一律剔除（#43 起普通轮新增 skill 工具，主动轮不得暴露）。
+func TestProactiveSpecsExcludesSkill(t *testing.T) {
+	specs := []tools.Spec{
+		{Name: "get_current_time", Description: "time"},
+		{Name: "memory", Description: "mem", Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"op":   map[string]any{"type": "string", "enum": []string{"read", "list", "about", "history", "propose", "forget"}},
+				"type": map[string]any{"type": "string"},
+			},
+		}},
+		{Name: "skill", Description: "load skills", Parameters: map[string]any{"type": "object"}},
+	}
+	got := ProactiveSpecs(specs)
+	names := make([]string, len(got))
+	for i, s := range got {
+		names[i] = s.Name
+	}
+	if strings.Join(names, ",") != "get_current_time,memory" {
+		t.Fatalf("ProactiveSpecs = %v, want get_current_time,memory", names)
+	}
+	for _, s := range got {
+		if s.Name != "memory" {
+			continue
+		}
+		props := s.Parameters["properties"].(map[string]any)
+		ops := props["op"].(map[string]any)["enum"].([]string)
+		if strings.Join(ops, ",") != "read,list,about,history" {
+			t.Fatalf("proactive memory ops = %v, want read,list,about,history", ops)
+		}
+		if _, ok := props["type"]; ok {
+			t.Fatalf("proactive memory schema kept write property: %v", props)
+		}
+	}
+	if proactiveToolAllowed("skill", json.RawMessage(`{"op":"read","name":"story"}`)) {
+		t.Fatal("proactive turn must reject skill tool calls")
+	}
+	if ProactiveSpecs(nil) != nil {
+		t.Fatal("nil specs must stay nil")
+	}
+}
+
 // 主动轮：PreChat hook 不注入（todo nag/压缩提醒/bg 通知不进主动搭话）。
 func TestProactiveTurnSkipsPreChatInjection(t *testing.T) {
 	llm := &seqLLM{replies: []Response{{
